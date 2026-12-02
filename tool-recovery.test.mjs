@@ -207,7 +207,7 @@ test('a second missing native command requests one final explicit correction wit
       assert.deepEqual(body.tools,[])
       assert.deepEqual(body.contexts,[])
       assert.equal(body.isUserQuery,true)
-      assert.match(JSON.parse(body.query).content,/final correction/i)
+      assert.match(JSON.parse(body.query).content,/last shell call was missing its command/)
       assert.deepEqual(body.toolUseResults.map(({id,params,success})=>({id,params,success})),[
         {id:'second-rejected',params:{command:' '},success:false},
       ])
@@ -224,6 +224,52 @@ test('three missing native commands exhaust recovery before dispatch',async()=>{
   const f=await fixture(['initial','correction','last'].map(id=>()=>[call('bash',{},id),done]))
   await failure(await f.request(undefined,{stream:true}),true,/requires a nonempty command/)
   assert.equal(f.executions().length,3)
+})
+
+const incompleteShellCorrection=body=>{
+  const marker=body.systemReminder.match(/<\|MAGPIE_TOOL_CALLS:[\w-]+\|>/)[0]
+  return answer(marker+'[{"name":"bash","arguments":{"command":"printf incomplete')
+}
+
+test('an incomplete text block after two missing commands gets one formatting attempt',async()=>{
+  const args={command:'printf compact_fixture'}
+  const f=await fixture([
+    ()=>[call('bash',{},'initial-missing'),done],
+    ()=>[call('bash',{command:' '},'correction-missing'),done],
+    incompleteShellCorrection,
+    body=>{
+      assert.deepEqual(body.tools,[])
+      assert.deepEqual(body.toolUseResults,[])
+      assert.deepEqual(body.contexts,[])
+      assert.equal(body.isUserQuery,true)
+      assert.match(JSON.parse(body.query).content,/incomplete tool-call block/)
+      assert.ok(!body.query.includes('printf incomplete'))
+      return toolBlock(body,'bash',args)
+    },
+    ()=>answer('actual result received'),
+  ])
+  const messages=[{role:'user',content:'Execute a local synthetic command'}]
+  const first=await message(await f.request(messages,{stream:true}),true)
+  assert.equal(first.tool_calls.length,1)
+  const tool=first.tool_calls[0]
+  assert.deepEqual(JSON.parse(tool.function.arguments),args)
+  assert.equal(f.executions().length,4)
+  assert.equal(f.executions()[3].taskId,f.executions()[0].taskId)
+  messages.push(first,{role:'tool',tool_call_id:tool.id,content:'actual local result'})
+  assert.match((await message(await f.request(messages,{stream:true}),true)).content,/actual result received/)
+  assert.equal(f.executions()[4].toolUseResults.length,0)
+  assert.match(f.executions()[4].query,/actual local result/)
+})
+
+test('a second incomplete shell correction fails atomically after four executes',async()=>{
+  const f=await fixture([
+    ()=>[call('bash',{},'initial-missing'),done],
+    ()=>[call('bash',{},'correction-missing'),done],
+    incompleteShellCorrection,
+    incompleteShellCorrection,
+  ])
+  await failure(await f.request(undefined,{stream:true}),true,/incomplete tool call block \(format regeneration budget exhausted\)/)
+  assert.equal(f.executions().length,4)
 })
 
 test('conflicting native commands retain the existing correction and never execute',async()=>{

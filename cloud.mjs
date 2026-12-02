@@ -15,10 +15,10 @@ const VERSION = "1.8.0"
 const str = value => typeof value === "string" ? value : ""
 const frame = value => `data: ${JSON.stringify(value)}\n\n`
 const MAX_SESSIONS = 64
-// Per request: initial execute, one contract correction, and one last attempt
-// for a missing shell command or a completed-but-incomplete text block.
+// Normally three executes suffice. When a missing shell command consumes the
+// third execute, a completed but incomplete text block can still be regenerated once.
 const MAX_FORMAT_REGENERATIONS = 1
-const MAX_EXECUTES_PER_REQUEST = 3
+const DEFAULT_EXECUTE_LIMIT = 3
 const SMALL_NEXT_CALL = "Choose the smallest complete next call and return its entire JSON object and closing marker before stopping. Prefer a small incremental operation supported by the offered schema instead of a large inline file body or batch. Never omit required arguments, invent append flags, or execute/split operations yourself."
 
 export function enterpriseOrigin(value) {
@@ -344,7 +344,8 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
     const requested = value => Number.isSafeInteger(value) && value > 0 ? value : null
     // Counts and fixed enums only. No text, arguments, IDs, markers, tool
     // names, reasoning, credentials or arbitrary upstream fields are retained.
-    const diagnostics = {version:1, execute_attempts:1, max_executes:MAX_EXECUTES_PER_REQUEST, format_regenerations:0, client_max_tokens:requested(chat.max_tokens), client_max_completion_tokens:requested(chat.max_completion_tokens), client_output_limit_forwarded:false, turns:[]}
+    let executeLimit = DEFAULT_EXECUTE_LIMIT
+    const diagnostics = {version:1, execute_attempts:1, max_executes:executeLimit, format_regenerations:0, client_max_tokens:requested(chat.max_tokens), client_max_completion_tokens:requested(chat.max_completion_tokens), client_output_limit_forwarded:false, turns:[]}
     try {
       let format = "", formatRegenerations = 0, preferText = false, lastShellAttempt = false
       for (let correction = 0; ; correction++) {
@@ -426,9 +427,11 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 format = correctionFormat(spec)
                 if (preferText) format += "\nThe native shell call did not include a command. Use the text block to return the exact command for the requested operation, with all required arguments, or explain why the command is unavailable."
                 if (lastShellAttempt) {
+                  executeLimit = DEFAULT_EXECUTE_LIMIT + MAX_FORMAT_REGENERATIONS
+                  diagnostics.max_executes = executeLimit
                   formatFeedback = JSON.stringify({
                     role: "system",
-                    content: "Adapter validation feedback: the last shell call was missing its command. No client tool ran. This is the final correction. Return a complete client tool block using the exact markers and arguments in the current systemReminder. If you cannot determine the command, explain the limitation when tool_choice permits. Wait for real client results.",
+                    content: "Adapter validation feedback: the last shell call was missing its command. No client tool ran. Return one complete client tool block using the exact markers and arguments in the current systemReminder. If you cannot determine the command, explain the limitation when tool_choice permits. Wait for real client results.",
                   })
                 }
                 const names = clientToolContract(spec).functions.map(tool => tool.name)
@@ -448,7 +451,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 const parsed = parseToolCalls(correctionText, spec)
                 turn.block = blockSummary(correctionText, spec)
                 if (parsed.invalid) turn.outcome = "invalid_text"
-                if (parsed.invalid === "the model returned an incomplete tool call block" && !batch.length && correction + 1 < MAX_EXECUTES_PER_REQUEST && formatRegenerations < MAX_FORMAT_REGENERATIONS) {
+                if (parsed.invalid === "the model returned an incomplete tool call block" && !batch.length && correction + 1 < executeLimit && formatRegenerations < MAX_FORMAT_REGENERATIONS) {
                   // Only a terminal ANSWER with no pending native calls is
                   // eligible. Do not guess missing JSON, replay results, or
                   // fabricate a native ID for rejected text. The entire text
@@ -456,7 +459,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                   formatRegenerations++
                   diagnostics.format_regenerations = formatRegenerations
                   results = []
-                  formatFeedback = JSON.stringify({role:"system", content:`Adapter validation feedback: the previous response contained an incomplete tool-call block and was rejected in full before dispatch. No client tool ran from that response. This is the final formatting attempt for this request. Regenerate a complete response from the beginning using the current client contract and both exact markers. ${SMALL_NEXT_CALL} Do not continue the truncated block, replay previous tool results, or claim execution. If no offered tool can express the operation, explain the limitation when tool_choice permits.`})
+                  formatFeedback = JSON.stringify({role:"system", content:`Adapter validation feedback: the previous response contained an incomplete tool-call block and was rejected in full before dispatch. No client tool ran from that response. This is the final formatting attempt for this request. Regenerate a complete response from the beginning. When issuing a call, output only the opening marker, a compact JSON array on one line matching the client schema, and the closing marker. ${SMALL_NEXT_CALL} Do not continue the truncated block, replay previous tool results, or claim execution. If no offered tool can express the operation, explain the limitation when tool_choice permits.`})
                   break
                 }
                 if (parsed.invalid) {
@@ -481,7 +484,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
           }
         }
         if (!results) throw new Error("Comate stream ended before its completion event")
-        if (correction + 1 >= MAX_EXECUTES_PER_REQUEST) throw new Error("Comate correction execute budget exhausted")
+        if (correction + 1 >= executeLimit) throw new Error("Comate correction execute budget exhausted")
         diagnostics.execute_attempts++
         body = await correctContract(results, format, formatFeedback, preferText)
       }
