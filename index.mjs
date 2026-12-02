@@ -3,6 +3,7 @@ import * as discovery from "./discovery.mjs"
 import { cloudHooks } from "./cloud.mjs"
 import {
   buildQuery,
+  COMATE_QUOTA_ERROR,
   comatePieces,
   consumeComateSSE,
   events,
@@ -35,8 +36,8 @@ function safeMessage(message, secret) {
   return safe
 }
 
-function errorResponse(status, message, signIn, secret = "") {
-  return new Response(JSON.stringify({ error: { message: safeMessage(message, secret), type: "comate_error", code: status } }), {
+function errorResponse(status, message, signIn, secret = "", code = status) {
+  return new Response(JSON.stringify({ error: { message: safeMessage(message, secret), type: "comate_error", code } }), {
     status,
     headers: {
       "content-type": "application/json",
@@ -45,8 +46,8 @@ function errorResponse(status, message, signIn, secret = "") {
   })
 }
 
-function apiErrorChunk(message, secret) {
-  return `data: ${JSON.stringify({ error: { message: safeMessage(message, secret), type: "api_error", code: "comate_error" } })}\n\n`
+function apiErrorChunk(message, secret, code = "comate_error") {
+  return `data: ${JSON.stringify({ error: { message: safeMessage(message, secret), type: "api_error", code } })}\n\n`
 }
 
 const TEXT_PART_TYPES = new Set(["text", "input_text", "output_text"])
@@ -244,7 +245,11 @@ async function finished(chat, response, task, toolSpec, uuid, license) {
 
   if (result.terminal) task.finish()
   else await task.cancel()
-  if (!result.ok) { task.cleanup(); return errorResponse(502, result.error, "kept", license) }
+  if (!result.ok) {
+    task.cleanup()
+    const code = result.terminal?.errorCode
+    return errorResponse(code === COMATE_QUOTA_ERROR ? 429 : 502, result.error, "kept", license, code)
+  }
 
   const completion = completionResult(chat, result, toolSpec, uuid)
   if (completion.error) { task.cleanup(); return errorResponse(502, completion.error, "kept", license) }
@@ -267,6 +272,7 @@ function streamed(chat, response, task, toolSpec, uuid, license) {
     yield chunks.encode({ role: "assistant" })
     let terminal = false
     let failed = ""
+    let failureCode
     try {
       for await (const piece of comatePieces(response.body)) {
         if (piece.text) {
@@ -283,13 +289,14 @@ function streamed(chat, response, task, toolSpec, uuid, license) {
           terminal = true
           task.finish()
           if (piece.status !== "completed") failed = `Comate task failed: ${piece.errorMessage || piece.status || "unknown status"}`
+          failureCode = piece.errorCode
           break
         }
       }
       if (!terminal && !failed) failed = "Comate stream ended before a terminal task event."
       if (failed) {
         if (!terminal) await task.cancel()
-        yield apiErrorChunk(failed, license)
+        yield apiErrorChunk(failed, license, failureCode)
         yield chunks.done
         return
       }

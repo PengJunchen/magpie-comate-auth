@@ -2,7 +2,7 @@
 // Only the calling client executes local tools. No desktop-service fallback.
 import { randomUUID } from "node:crypto"
 import * as discovery from "./discovery.mjs"
-import { buildQuery, events, MAX_TOOL_TEXT_CHARS, parseToolCalls } from "./protocol.mjs"
+import { buildQuery, COMATE_QUOTA_ERROR, events, MAX_TOOL_TEXT_CHARS, parseToolCalls } from "./protocol.mjs"
 import { normalizeMessages, imagesFrom } from "./images.mjs"
 import { clientToolCall, clientToolContract, UnofferedToolError, ToolContractError } from "./tool-adapter.mjs"
 import { SESSION_HEADER, sessionKey, historyHash, catalogHash, continuation, nativeResults } from "./cloud-session.mjs"
@@ -330,7 +330,13 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
           const content = event?.content
           if (!content || typeof content.type !== "string") throw new Error("Unexpected Comate cloud event envelope")
           const detail = content.detail ?? {}
-          if (["EXCEPTION", "QUOTA_EXCEED", "TOOL"].includes(content.type)) throw new Error(`Comate cloud stopped: ${content.type}`)
+          if (content.type === "QUOTA_EXCEED") {
+            const message = detail.userType === "TRIAL_ENTERPRISE"
+              ? "Comate enterprise trial quota is exhausted (QUOTA_EXCEED). Contact your organization administrator."
+              : "Comate cloud stopped: QUOTA_EXCEED"
+            throw Object.assign(new Error(message), { code: COMATE_QUOTA_ERROR })
+          }
+          if (content.type === "EXCEPTION" || content.type === "TOOL") throw new Error(`Comate cloud stopped: ${content.type}`)
           if (content.type.startsWith("FUNCTION_CALL_")) {
             for (const tool of detail.toolUse ?? []) {
               if (!str(tool.id)) throw new Error("Cloud tool call has no id")
@@ -441,7 +447,8 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
     } catch (error) {
       const last = diagnostics.turns.at(-1)
       if (last?.outcome === "stream_open") last.outcome = "failed"
-      yield frame({ type: "task_failed", errorMessage: `${error.message} [comate_diagnostics=${JSON.stringify(diagnostics)}]` })
+      const errorCode = error.code === COMATE_QUOTA_ERROR ? COMATE_QUOTA_ERROR : undefined
+      yield frame({ type: "task_failed", errorCode, errorMessage: `${error.message} [comate_diagnostics=${JSON.stringify(diagnostics)}]` })
     }
   }
   const iterator = convert()

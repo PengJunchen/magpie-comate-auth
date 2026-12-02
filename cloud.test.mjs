@@ -48,8 +48,33 @@ test('required choice rejects prose and none rejects native calls',async()=>{
 test('non-SSE and redirects do not become successful replies',async()=>{
  const x=await setup([],url=>url.endsWith('/execute')?Response.json({ok:true}):null);assert.equal((await x.fetchChat({})).status,502)
 })
-test('quota failures stay errors in a streaming completion',async()=>{
- const x=await setup([{content:{type:'QUOTA_EXCEED'}}]);const text=await(await x.fetchChat({stream:true})).text();assert.match(text,/error/);assert.doesNotMatch(text,/"finish_reason":"stop"/)
+for (const stream of [false, true]) test(`enterprise quota stays a typed error (stream=${stream})`, async () => {
+  const x = await setup([{content:{type:'QUOTA_EXCEED', detail:{
+    userType:'TRIAL_ENTERPRISE', key:'private-upstream-id', autoModel:'',
+    userActions:{cards:[{message:'untrusted upstream text'}]},
+  }}}])
+  const response = await x.fetchChat({stream})
+  assert.equal(response.status, stream ? 200 : 429)
+  if (!stream) assert.equal(response.headers.get('X-Magpie-Sign-In'), 'kept')
+  const body = await response.text()
+  const error = stream
+    ? body.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6))).find(frame => frame.error).error
+    : JSON.parse(body).error
+  assert.equal(error.code, 'comate_quota_exceeded')
+  assert.match(error.message, /Comate enterprise trial quota is exhausted/)
+  assert.match(error.message, /QUOTA_EXCEED/)
+  assert.doesNotMatch(body, /private-upstream-id|untrusted upstream text|"finish_reason":"stop"/)
+  assert.equal(x.calls.filter(call => call.url.endsWith('/execute')).length, 1)
+})
+
+test('quota without an upstream account type stays generic', async () => {
+  const x = await setup([{content:{type:'QUOTA_EXCEED'}}])
+  const response = await x.fetchChat({})
+  assert.equal(response.status, 429)
+  const {error} = await response.json()
+  assert.equal(error.code, 'comate_quota_exceeded')
+  assert.match(error.message, /QUOTA_EXCEED/)
+  assert.doesNotMatch(error.message, /enterprise trial/)
 })
 test('empty successful terminal is an error',async()=>{const x=await setup([answer({end:true})]);assert.equal((await x.fetchChat({})).status,502)})
 test('cloud model aliases isolate accounts and plugin instances',async()=>{

@@ -494,6 +494,8 @@ function chunkPieces(chunk, state) {
   }
 }
 
+export const COMATE_QUOTA_ERROR = "comate_quota_exceeded"
+
 export function piecesOf(value, state) {
   if (!value || typeof value !== "object") return []
   if (value.kind === "delta-batch") {
@@ -505,7 +507,9 @@ export function piecesOf(value, state) {
     return [{ done: true, status: string(value.status), errorMessage: string(value.errorMessage) }]
   }
   if (value.type === "task_failed") {
-    return [{ done: true, status: "failed", errorMessage: string(value.errorMessage) || string(value.error) }]
+    const failure = { done: true, status: "failed", errorMessage: string(value.errorMessage) || string(value.error) }
+    if (value.errorCode === COMATE_QUOTA_ERROR) failure.errorCode = COMATE_QUOTA_ERROR
+    return [failure]
   }
   if (value.type === "stream_done") return [{ done: true, status: "stream_done", errorMessage: "" }]
   if (typeof value.kind === "string") return chunkPieces(value, state)
