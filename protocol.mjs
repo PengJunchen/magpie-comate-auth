@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { clientArguments, normalizeArguments } from "./tool-schema.mjs"
+import { SHELL_TOOLS, validShellCommand } from "./tool-profiles.mjs"
 
 export const MAX_TOOL_CALLS = 64
 export const MAX_TOOL_TEXT_CHARS = 256 * 1024
@@ -223,6 +224,10 @@ function validateCalls(value, spec) {
     try {
       const schema = target.function.parameters ?? {}
       args = normalizeArguments(clientArguments(args, schema), schema)
+      const shell = SHELL_TOOLS.find(tool => tool.name === originalName)
+      if (shell && schema.properties?.[shell.command]?.type === "string" && !validShellCommand(args[shell.command])) {
+        return { invalid: "shell tool call requires a nonempty, NUL-free command" }
+      }
     } catch (error) {
       return { invalid: error.message }
     }

@@ -3,7 +3,7 @@
 const quote = text => "'" + text.replaceAll("'", "'\\''") + "'"
 
 import { clientArguments, normalizeArguments, ToolArgumentError } from "./tool-schema.mjs"
-import { SHELL_TOOLS, RENAMED_TOOLS } from "./tool-profiles.mjs"
+import { SHELL_TOOLS, RENAMED_TOOLS, validShellCommand } from "./tool-profiles.mjs"
 import { isSearchCall, searchCall } from "./tool-search.mjs"
 
 const declared = spec => spec.tools.map(tool => ({
@@ -66,8 +66,11 @@ export class ToolContractError extends Error {
   constructor(name, cause) {
     super(`Comate tool ${JSON.stringify(name)} rejected arguments: ${cause.message}`)
     this.name = "ToolContractError"
+    this.missingShellCommand = cause instanceof MissingShellCommandError
   }
 }
+
+class MissingShellCommandError extends ToolArgumentError {}
 
 // The cloud tools field alone does not guarantee that a vendor model sees
 // custom client schemas. Render the same contract, plus only existing adapter
@@ -138,7 +141,11 @@ function adaptClientToolCall(call, spec) {
   const errors = []
   if (direct) {
     const input = clientArguments(call.input, direct.schema)
-    try { return finish(direct, profile && direct.schema.properties ? renameFields(input, profile, direct) : input) } catch (error) { errors.push(error) }
+    const shell = SHELL_TOOLS.find(tool => tool.name === name)
+    const hasShellCommand = shell && direct.schema.properties?.[shell.command]?.type === "string"
+    if (!hasShellCommand || validShellCommand(input[shell.command])) {
+      try { return finish(direct, profile && direct.schema.properties ? renameFields(input, profile, direct) : input) } catch (error) { errors.push(error) }
+    }
   }
   if (profile) {
     for (const candidate of profile.client) {
@@ -156,7 +163,8 @@ function adaptClientToolCall(call, spec) {
     }
   }
   if (errors.length) {
-    const ErrorType = errors.every(error => error instanceof ToolArgumentError) ? ToolArgumentError : Error
+    const ErrorType = errors.some(error => error instanceof MissingShellCommandError) ? MissingShellCommandError
+      : errors.every(error => error instanceof ToolArgumentError) ? ToolArgumentError : Error
     throw new ErrorType([...new Set(errors.map(error => error.message))].join("; "))
   }
   throw new UnofferedToolError(call.name)
@@ -254,7 +262,8 @@ function commandCall(call, spec) {
   const unknown = Object.keys(call.input).filter(key => !allowed.has(key))
   if (unknown.length) throw new ToolArgumentError("Comate shell call contains unsupported options: " + unknown.join(", "))
   const commands = [call.input.command, call.input.cmd].filter(value => value !== undefined)
-  if (!commands.length || commands.some(value => typeof value !== "string" || !value.trim() || value.includes("\0")) || new Set(commands).size > 1) throw new ToolArgumentError("Comate shell call requires a nonempty, unambiguous command")
+  if (commands.every(value => typeof value === "string" && !value.trim())) throw new MissingShellCommandError("Comate shell call requires a nonempty command")
+  if (!commands.every(validShellCommand) || new Set(commands).size > 1) throw new ToolArgumentError("Comate shell call requires a nonempty, unambiguous command")
   const command = commands[0]
   const directories = [call.input.cwd, call.input.workdir, call.input.working_directory, call.input.target_directory].filter(value => value !== undefined)
   if (directories.some(value => typeof value !== "string" || !value.trim() || value.includes("\0")) || new Set(directories).size > 1) throw new ToolArgumentError("Comate run_command has an invalid or ambiguous working directory")

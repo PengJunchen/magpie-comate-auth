@@ -11,6 +11,11 @@ const nativeInput = {target_file:'scratch/obsolete.txt'}
 const call = (name, input=nativeInput, id='rejected-native') => ({content:{type:'FUNCTION_CALL_END',detail:{toolUse:[{id,name,input}]}}})
 const done = {content:{type:'ANSWER',detail:{end:true}}}
 const answer = text => [{content:{type:'ANSWER',detail:{delta:text,end:true}}}]
+const toolBlock = (body, name, args) => {
+  const marker = body.systemReminder.match(/<\|MAGPIE_TOOL_CALLS:([\w-]+)\|>/)
+  assert.ok(marker)
+  return answer(marker[0] + JSON.stringify([{name,arguments:args}]) + '<|/MAGPIE_TOOL_CALLS:' + marker[1] + '|>')
+}
 const sse = events => new Response(events.map(event=>'data: '+JSON.stringify(event)+'\n\n').join(''),{headers:{'content-type':'text/event-stream'}})
 
 async function fixture(replies) {
@@ -127,6 +132,47 @@ test('malformed offered arguments remain a named contract failure after one boun
   await failure(await f.request(undefined,{stream:true}),true,/Comate tool.*read.*rejected arguments/)
   assert.equal(f.executions().length,2)
   assert.equal(f.executions()[1].toolUseResults[0].success,false)
+})
+
+test('a missing native Bash command is recovered through a text-only client tool request',async()=>{
+  const args={command:'./wifi-scenario switched',description:'Exercise the synthetic Wi-Fi transition'}
+  const bash={type:'function',function:{name:'bash',parameters:{type:'object',properties:{command:{type:'string'},description:{type:'string'}},required:['command','description'],additionalProperties:false}}}
+  const input={command:'  ',current_parameter_status:'description'}
+  const f=await fixture([
+    ()=>[call('bash',input),done],
+    body=>body.tools.length?[call('bash',{},'repeated-empty'),done]:toolBlock(body,'bash',args),
+    ()=>answer('actual fixture complete'),
+  ])
+  const messages=[{role:'user',content:'Execute the synthetic Wi-Fi scenario'}]
+  const extra={tools:[bash],stream:true}
+  const first=await message(await f.request(messages,extra),true)
+  assert.equal(first.tool_calls.length,1)
+  const clientCall=first.tool_calls[0]
+  assert.equal(clientCall.function.name,'bash')
+  assert.deepEqual(JSON.parse(clientCall.function.arguments),args)
+  const [initial,correction]=f.executions()
+  assert.equal(initial.tools.length,1)
+  assert.deepEqual(correction.tools,[])
+  assert.equal(correction.taskId,initial.taskId)
+  assert.deepEqual(correction.toolUseResults.map(({id,params,success})=>({id,params,success})),[{id:'rejected-native',params:input,success:false}])
+
+  messages.push(first,{role:'tool',tool_call_id:clientCall.id,content:'synthetic fixture result'})
+  assert.match((await message(await f.request(messages,extra),true)).content,/actual fixture complete/)
+  assert.match(f.executions()[2].query,/synthetic fixture result/)
+  assert.deepEqual(f.executions()[2].toolUseResults,[])
+})
+
+test('a text correction with a blank shell command still fails before dispatch',async()=>{
+  const f=await fixture([()=>[call('bash',{}),done],body=>toolBlock(body,'bash',{command:' '})])
+  await failure(await f.request(undefined,{stream:true}),true,/nonempty/)
+  assert.equal(f.executions().length,2)
+})
+
+test('conflicting native commands retain the existing correction and never execute',async()=>{
+  const events=()=>[call('bash',{command:'printf left',cmd:'printf right'}),done]
+  const f=await fixture([events,events])
+  await failure(await f.request(undefined,{stream:true}),true,/unambiguous command/)
+  assert.deepEqual(f.executions()[1].tools,f.executions()[0].tools)
 })
 
 test('named tool selection remains enforced after correction',async()=>{
