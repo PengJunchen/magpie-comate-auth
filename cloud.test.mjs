@@ -52,6 +52,62 @@ test('a configured enterprise origin is not retried on the public service', asyn
   assert.equal(new URL(x.calls[0].url).origin, 'https://enterprise.example')
 })
 
+test('License setup exposes the public address and asks for the key only through Magpie', async () => {
+  const hooks = await ComateAuthPlugin()
+  const method = hooks.auth.methods.find(method => method.type === 'api')
+  assert.equal(method.authorize, undefined)
+  assert.deepEqual(method.prompts.map(prompt => prompt.key), ['connection', 'serviceOrigin'])
+  assert.match(method.prompts[0].options[0].label, /https:\/\/comate\.baidu\.com/)
+  assert.deepEqual(method.prompts[1].when, {key:'connection', op:'eq', value:'enterprise'})
+  assert.equal(method.prompts[1].validate('https://enterprise.example:8443'), undefined)
+  assert.match(method.prompts[1].validate('https://enterprise.example/path'), /HTTP/)
+})
+
+test('License routes keep same-key catalogs and conversations separate by endpoint', async () => {
+  const publicOrigin = 'https://comate.baidu.com'
+  const enterpriseOrigin = 'http://enterprise.example:8090'
+  const origins = []
+  let account = {...auth, metadata:{connection:'enterprise', serviceOrigin:enterpriseOrigin}}
+  const fetchImpl = async (url, init) => {
+    const {origin, pathname} = new URL(url)
+    const request = JSON.parse(init.body)
+    const action = pathname.split('/').at(-1)
+    origins.push([origin, action, request.modelKey])
+    if (action === 'available') return Response.json({data:[{modelId:origin === publicOrigin ? 'public-model' : 'private-model', displayName:'Shared alias'}]})
+    if (action === 'conversation') return Response.json({data:{id:'conversation'}})
+    if (action === 'task') return Response.json({data:{taskId:'task'}})
+    return sse([answer({delta:'ok', end:true})])
+  }
+  const hooks = await ComateAuthPlugin({}, {fetchImpl, privateOrigin:enterpriseOrigin})
+  const loader = await hooks.auth.loader(async () => account)
+  assert.equal(loader.baseURL, enterpriseOrigin + '/v1')
+  const messages = [{role:'user',content:'hello'}]
+  const chat = (messages, model = 'Shared alias', session = 'shared-session') => loader.fetch('https://unused/v1/chat/completions', {
+    headers:{'x-magpie-comate-session':session},
+    body:JSON.stringify({model, messages}),
+  })
+  const catalog = account => hooks.provider.models({id:'comate', models:{}}, {auth:account})
+  assert.ok((await catalog(account))['private-model'])
+  assert.equal((await chat(messages)).status, 200)
+  account = {...auth, metadata:{connection:'public'}}
+  assert.equal((await hooks.auth.loader(async () => account)).baseURL, publicOrigin + '/v1')
+  assert.ok((await catalog(account))['public-model'])
+  assert.equal((await chat([...messages,{role:'assistant',content:'ok'},{role:'user',content:'again'}])).status, 200)
+  account = {...auth, metadata:{connection:'enterprise', serviceOrigin:enterpriseOrigin}}
+  assert.equal((await chat(messages)).status, 200)
+  assert.deepEqual(origins.filter(([, action]) => action === 'execute').map(([origin, , model]) => [origin, model]),
+    [[enterpriseOrigin,'private-model'],[publicOrigin,'public-model'],[enterpriseOrigin,'private-model']])
+  assert.deepEqual(origins.filter(([, action]) => action === 'conversation').map(([origin]) => origin),
+    [enterpriseOrigin,publicOrigin,enterpriseOrigin])
+  account = {...auth, metadata:{connection:'public'}}
+  assert.equal((await chat(messages, 'same-model', 'same-model-session')).status, 200)
+  account = {...auth, metadata:{connection:'enterprise', serviceOrigin:enterpriseOrigin}}
+  assert.equal((await chat([...messages,{role:'assistant',content:'ok'},{role:'user',content:'again'}],
+    'same-model', 'same-model-session')).status, 200)
+  assert.deepEqual(origins.filter(([, action]) => action === 'conversation').slice(-2).map(([origin]) => origin),
+    [publicOrigin,enterpriseOrigin])
+})
+
 for (const privateOrigin of ['', 'enterprise.example', 'https://enterprise.example/path',
   'https://user@enterprise.example', 'ftp://enterprise.example', 'https://enterprise.example?key=value']) {
   test(`rejects an invalid enterprise origin (${privateOrigin})`, async () => {

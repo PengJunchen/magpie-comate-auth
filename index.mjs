@@ -1,6 +1,6 @@
 import { randomUUID as nodeRandomUUID } from "node:crypto"
 import * as discovery from "./discovery.mjs"
-import { cloudHooks } from "./cloud.mjs"
+import { cloudHooks, COMATE_PUBLIC_ORIGIN, enterpriseOrigin } from "./cloud.mjs"
 import {
   buildQuery,
   COMATE_QUOTA_ERROR,
@@ -398,28 +398,33 @@ function desktopSignIn(discoveryOptions) {
 function licenseSignIn() {
   return {
     type: "api",
-    label: "Comate license (paste)",
+    label: "Comate License",
     placeholder: "Comate license",
     prompts: [
       {
-        type: "text",
-        key: "license",
-        message: "Comate license (baidu.comate.license in Comate settings)",
-        validate: (value) => (string(value).trim() ? undefined : "Paste Comate's license"),
+        type: "select",
+        key: "connection",
+        message: "Comate service address",
+        options: [
+          { label: `Public (default): ${COMATE_PUBLIC_ORIGIN}`, value: "public" },
+          { label: "Enterprise private endpoint", value: "enterprise" },
+        ],
       },
-
+      {
+        type: "text",
+        key: "serviceOrigin",
+        message: "Enterprise service address",
+        placeholder: "https://comate.example.com:8443",
+        when: { key: "connection", op: "eq", value: "enterprise" },
+        validate(value) {
+          try {
+            enterpriseOrigin(value)
+          } catch (error) {
+            return error.message
+          }
+        },
+      },
     ],
-    authorize(inputs) {
-      const license = string(inputs?.license).trim()
-      if (!license) return { type: "failed", error: "Paste Comate's license" }
-      const rawPort = string(inputs?.port).trim()
-      const port = rawPort ? Number(rawPort) : 0
-      return {
-        type: "success",
-        key: license,
-        metadata: { ...(port ? { port } : {}), source: "comate-paste" },
-      }
-    },
   }
 }
 

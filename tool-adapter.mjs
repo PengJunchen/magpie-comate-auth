@@ -250,7 +250,9 @@ function filteredDirectoryCommand(operand, depth, ignores) {
 
 function commandCall(call, spec) {
   const allowed = new Set(["command", "cmd", "description", "explanation", "cwd", "workdir", "working_directory", "target_directory", "timeoutMs", "timeout_ms", "run_in_background", "is_background", "should_wait"])
-  const unknown = Object.keys(call.input).filter(key => !allowed.has(key))
+  // Comate can include its parameter status on a completed native call.
+  // The client gets only its execution fields. Continuation keeps the original call.
+  const unknown = Object.keys(call.input).filter(key => key !== "current_parameter_status" && !allowed.has(key))
   if (unknown.length) throw new ToolArgumentError("Comate shell call contains unsupported options: " + unknown.join(", "))
   const commands = [call.input.command, call.input.cmd].filter(value => value !== undefined)
   if (!commands.length || commands.some(value => typeof value !== "string" || !value.trim() || value.includes("\0")) || new Set(commands).size > 1) throw new ToolArgumentError("Comate shell call requires a nonempty, unambiguous command")

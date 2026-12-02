@@ -8,7 +8,7 @@ import { clientToolCall, clientToolContract, UnofferedToolError, ToolContractErr
 import { SESSION_HEADER, sessionKey, historyHash, catalogHash, continuation, nativeResults } from "./cloud-session.mjs"
 import { createUsageMeter } from "./usage.mjs"
 
-const ORIGIN = "https://comate.baidu.com"
+export const COMATE_PUBLIC_ORIGIN = "https://comate.baidu.com"
 const API = "/api/aidevops/autocomate/rest/autowork/v2"
 const FILE_API = "/api/aidevops/autocomate/rest/autowork/v1/file"
 const VERSION = "1.8.0"
@@ -21,7 +21,7 @@ const MAX_FORMAT_REGENERATIONS = 1
 const MAX_EXECUTES_PER_REQUEST = 3
 const SMALL_NEXT_CALL = "Choose the smallest complete next call and return its entire JSON object and closing marker before stopping. Prefer a small incremental operation supported by the offered schema instead of a large inline file body or batch. Never omit required arguments, invent append flags, or execute/split operations yourself."
 
-function enterpriseOrigin(value) {
+export function enterpriseOrigin(value) {
   try {
     if (typeof value === "string") {
       const url = new URL(value)
@@ -83,9 +83,22 @@ export function cloudHooks(hooks, options = {}, shared) {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
   const origin = options.privateOrigin !== undefined
     ? enterpriseOrigin(options.privateOrigin)
-    : options.cloudOrigin && options.fetchImpl ? new URL(options.cloudOrigin).origin : ORIGIN
+    : options.cloudOrigin && options.fetchImpl ? new URL(options.cloudOrigin).origin : COMATE_PUBLIC_ORIGIN
   const aliases = new Map(), sessions = new Map(), busy = new Map()
-  const credential = getAuth => discovery.credential(getAuth, { ...(options.discoveryOptions ?? options), port: 8741 })
+  const originOf = auth => {
+    const connection = auth?.metadata?.connection
+    if (connection === "public") return COMATE_PUBLIC_ORIGIN
+    if (connection === "enterprise") return enterpriseOrigin(auth.metadata.serviceOrigin)
+    if (connection !== undefined) throw new Error("Select a valid Comate service address.")
+    return origin
+  }
+  const credential = async getAuth => {
+    const auth = await getAuth()
+    const account = await discovery.credential(() => auth, { ...(options.discoveryOptions ?? options), port: 8741 })
+    if (!account) return null
+    const accountOrigin = originOf(auth)
+    return { ...account, origin: accountOrigin, scope: JSON.stringify([accountOrigin, account.license]) }
+  }
   const redact = (message, license) => String(message).split(license).join("[redacted]").split(encodeURIComponent(license)).join("[redacted]")
   const failure = (status, message, license = "") => new Response(JSON.stringify({ error: { type: "comate_error", message: license ? redact(message, license) : String(message), code: status } }), {
     status, headers: { "content-type": "application/json", "X-Magpie-Sign-In": status === 401 ? "expired" : "kept" },
@@ -99,7 +112,7 @@ export function cloudHooks(hooks, options = {}, shared) {
       if (!busy.has(old)) sessions.delete(old)
     }
   }
-  async function post(path, body, license, signal, sse = false) {
+  async function post(path, body, { origin, license }, signal, sse = false) {
     const deadline = new AbortController()
     const ms = path.includes("/file/") ? options.uploadTimeoutMs ?? 30_000 : sse ? options.headerTimeoutMs ?? 300_000 : options.metadataTimeoutMs ?? 15_000
     const timer = setTimeout(() => deadline.abort(new DOMException("Comate cloud did not respond within this phase's deadline", "TimeoutError")), ms)
@@ -125,10 +138,11 @@ export function cloudHooks(hooks, options = {}, shared) {
       return value.data
     } finally { clearTimeout(timer) }
   }
-  async function upload(images, license, signal) {
+  async function upload(images, account, signal) {
+    const { origin, license } = account
     const uploaded = []
     for (const image of images) {
-      const data = await post(FILE_API + "/upload", { ...image, scene: "Composer", fileData: image.data, data: undefined }, license, signal)
+      const data = await post(FILE_API + "/upload", { ...image, scene: "Composer", fileData: image.data, data: undefined }, account, signal)
       const id = typeof data?.id === "number" ? data.id : typeof data?.id === "string" && /^\d+$/.test(data.id) ? Number(data.id) : NaN
       if (!Number.isSafeInteger(id) || id < 0) throw new Error("Comate image upload returned no valid id")
       const url = str(data.url) || `${origin}${FILE_API}/stream/${data.id}?authorization=${Buffer.from(license).toString("base64")}`
@@ -150,23 +164,24 @@ export function cloudHooks(hooks, options = {}, shared) {
     let a
     try {
       a = await credential(async () => auth)
-      const data = await post("/api/v2/api/models/available", { username: a.license, type: "ZULU", rootRepo: "", submodules: [], zuluVersion: VERSION, source: "plugin", ideType: "zulucli" }, a.license)
+      const data = await post("/api/v2/api/models/available", { username: a.license, type: "ZULU", rootRepo: "", submodules: [], zuluVersion: VERSION, source: "plugin", ideType: "zulucli" }, a)
       const list = (Array.isArray(data) ? data : data?.models ?? []).filter(model => str(model?.modelId))
       if (!list.length) throw new Error("No live models")
       const names = new Map()
       for (const model of list) for (const name of [model.modelType, model.displayName]) if (str(name)) names.set(name, model.modelId)
       for (const model of list) names.set(model.modelId, model.modelId)
-      aliases.set(a.license, names)
+      aliases.set(a.scope, names)
       while (aliases.size > MAX_SESSIONS) aliases.delete(aliases.keys().next().value)
-      return Object.fromEntries(list.map(model => [model.modelId, shared.modelOf(provider, { ...model, thinking: model.thinking ?? model.supportThinking === true }, origin)]))
+      return Object.fromEntries(list.map(model => [model.modelId, shared.modelOf(provider, { ...model, thinking: model.thinking ?? model.supportThinking === true }, a.origin)]))
     } catch {
-      if (a) aliases.delete(a.license)
+      if (a) aliases.delete(a.scope)
       return provider.models
     }
   }
   hooks.auth.loader = async getAuth => {
-    if (!discovery.isComate(await getAuth())) return {}
-    return { baseURL: origin + "/v1", apiKey: "", async fetch(input, init = {}) {
+    const auth = await getAuth()
+    if (!discovery.isComate(auth)) return {}
+    return { baseURL: originOf(auth) + "/v1", apiKey: "", async fetch(input, init = {}) {
       let a, controller, key = "", lease, acquired = false, handedOff = false
       const releaseBusy = () => { if (acquired && busy.get(key) === lease) busy.delete(key) }
       try {
@@ -178,10 +193,10 @@ export function cloudHooks(hooks, options = {}, shared) {
         a = await credential(getAuth)
         if (!a) return failure(401, "Comate is not signed in")
         const want = str(chat.model).replace(/^comate\//, "")
-        const model = aliases.get(a.license)?.get(want) ?? want
+        const model = aliases.get(a.scope)?.get(want) ?? want
         if (!model) return failure(400, "The request names no model")
         const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : {}))
-        key = sessionKey(a.license, model, (headers.get(SESSION_HEADER) ?? "").slice(0, 128))
+        key = sessionKey(a.scope, model, (headers.get(SESSION_HEADER) ?? "").slice(0, 128))
         if (key && busy.has(key)) return failure(409, "This Comate session already has an active request", a.license)
         if (busy.size >= MAX_SESSIONS) return failure(429, "Too many concurrent Comate sessions", a.license)
         if (key) { lease = Symbol("comate-session-request"); busy.set(key, lease); acquired = true }
@@ -207,14 +222,14 @@ export function cloudHooks(hooks, options = {}, shared) {
         const common = { ...client, agentInfo: { agentName: "magpie", isProjectAgent: false } }
         let conversationId = previous?.conversationId, taskId = previous?.taskId
         if (!previous) {
-          const conversation = await post(API + "/conversation", common, a.license, signal)
+          const conversation = await post(API + "/conversation", common, a, signal)
           conversationId = conversation?.id ?? conversation?.data?.id
           if (conversationId == null) throw new Error("Comate returned no conversation id")
-          const task = await post(API + "/task", { ...common, conversationId }, a.license, signal)
+          const task = await post(API + "/task", { ...common, conversationId }, a, signal)
           taskId = task?.taskId ?? task?.data?.taskId
           if (taskId == null) throw new Error("Comate returned no task id")
         }
-        const contexts = await upload(requestImages, a.license, signal)
+        const contexts = await upload(requestImages, a, signal)
         // Mutating POSTs are never retried silently: an ambiguous network error
         // must not submit the same user query or tool result twice.
         const executeInput = {
@@ -226,7 +241,7 @@ export function cloudHooks(hooks, options = {}, shared) {
           systemReminder: instructions,
           extendUserQueryInfo: { commands: [], skills: [], subagents: [], rules: [] }, extend: { isMultiWorkspace: false, useWorkflow: false }, sendMode: "normal", isFirstQuery: !previous, enableMemory: false,
         }
-        const response = await post(API + "/execute", executeInput, a.license, signal, true)
+        const response = await post(API + "/execute", executeInput, a, signal, true)
         // New validation feedback, never a replay of a user query or actual
         // client result. Text formatting failures have no native result ID.
         const correctContract = async (results, correctionFormat, formatFeedback = "") => {
@@ -235,7 +250,7 @@ export function cloudHooks(hooks, options = {}, shared) {
             ...executeInput, query: formatFeedback, contexts: [], toolUseResults: results,
             systemReminder: nativeInstructions(request.toolSpec, true) + correctionFormat,
             isFirstQuery: false, isUserQuery: Boolean(formatFeedback),
-          }, a.license, signal, true)
+          }, a, signal, true)
           return corrected.body
         }
         const nativeCalls = []
