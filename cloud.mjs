@@ -21,6 +21,16 @@ const MAX_FORMAT_REGENERATIONS = 1
 const MAX_EXECUTES_PER_REQUEST = 3
 const SMALL_NEXT_CALL = "Choose the smallest complete next call and return its entire JSON object and closing marker before stopping. Prefer a small incremental operation supported by the offered schema instead of a large inline file body or batch. Never omit required arguments, invent append flags, or execute/split operations yourself."
 
+function enterpriseOrigin(value) {
+  try {
+    if (typeof value === "string") {
+      const url = new URL(value)
+      if ((url.protocol === "http:" || url.protocol === "https:") && url.href === url.origin + "/") return url.origin
+    }
+  } catch {}
+  throw new Error("Comate privateOrigin must be an HTTP(S) origin without a path, credentials, query, or fragment")
+}
+
 function correctionFormat(spec) {
   // nativeInstructions already carries the original client names and schemas.
   // Do not duplicate them with a second, alias-only text adapter contract.
@@ -71,7 +81,9 @@ const textContent = content => typeof content === "string" ? content : Array.isA
 
 export function cloudHooks(hooks, options = {}, shared) {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
-  const origin = options.cloudOrigin && options.fetchImpl ? new URL(options.cloudOrigin).origin : ORIGIN
+  const origin = options.privateOrigin !== undefined
+    ? enterpriseOrigin(options.privateOrigin)
+    : options.cloudOrigin && options.fetchImpl ? new URL(options.cloudOrigin).origin : ORIGIN
   const aliases = new Map(), sessions = new Map(), busy = new Map()
   const credential = getAuth => discovery.credential(getAuth, { ...(options.discoveryOptions ?? options), port: 8741 })
   const redact = (message, license) => String(message).split(license).join("[redacted]").split(encodeURIComponent(license)).join("[redacted]")
@@ -127,7 +139,7 @@ export function cloudHooks(hooks, options = {}, shared) {
   hooks.config = async config => {
     config.provider ??= {}
     config.provider.comate ??= {}
-    Object.assign(config.provider.comate, { name: "Comate", npm: "@ai-sdk/openai-compatible", api: ORIGIN + "/v1" })
+    Object.assign(config.provider.comate, { name: "Comate", npm: "@ai-sdk/openai-compatible", api: origin + "/v1" })
     config.provider.comate.models ??= {}
   }
   hooks["chat.headers"] = async (input, output) => {
@@ -146,7 +158,7 @@ export function cloudHooks(hooks, options = {}, shared) {
       for (const model of list) names.set(model.modelId, model.modelId)
       aliases.set(a.license, names)
       while (aliases.size > MAX_SESSIONS) aliases.delete(aliases.keys().next().value)
-      return Object.fromEntries(list.map(model => [model.modelId, shared.modelOf(provider, { ...model, thinking: model.thinking ?? model.supportThinking === true }, ORIGIN)]))
+      return Object.fromEntries(list.map(model => [model.modelId, shared.modelOf(provider, { ...model, thinking: model.thinking ?? model.supportThinking === true }, origin)]))
     } catch {
       if (a) aliases.delete(a.license)
       return provider.models
@@ -154,7 +166,7 @@ export function cloudHooks(hooks, options = {}, shared) {
   }
   hooks.auth.loader = async getAuth => {
     if (!discovery.isComate(await getAuth())) return {}
-    return { baseURL: ORIGIN + "/v1", apiKey: "", async fetch(input, init = {}) {
+    return { baseURL: origin + "/v1", apiKey: "", async fetch(input, init = {}) {
       let a, controller, key = "", lease, acquired = false, handedOff = false
       const releaseBusy = () => { if (acquired && busy.get(key) === lease) busy.delete(key) }
       try {

@@ -5,11 +5,11 @@ const auth = { type:'api', key:'test-secret', metadata:{source:'comate-paste'} }
 const answer = (detail) => ({content:{type:'ANSWER',detail}})
 const event = (type, input={}, name='echo') => ({content:{type,detail:{toolUse:[{id:'native-1', name, input}]}}})
 const sse = (items) => new Response(items.map(x=>'data: '+JSON.stringify(x)+'\n\n').join(''),{headers:{'content-type':'text/event-stream'}})
-async function setup(output, custom) {
+async function setup(output, custom, options = {}) {
   const calls=[]
   const fetchImpl=async(url,init)=>{
     calls.push({url,init,body:JSON.parse(init.body)})
-    assert.ok(url.startsWith('https://comate.baidu.com/'), 'never contact local desktop')
+    assert.equal(new URL(url).origin, options.privateOrigin ?? 'https://comate.baidu.com')
     assert.equal(init.redirect,'error')
     if(custom){const r=await custom(url,init);if(r)return r}
     if(url.endsWith('/available'))return Response.json({code:0,data:[{modelId:'live-model',modelType:'alias',displayName:'Live',supportThinking:true}]})
@@ -17,7 +17,7 @@ async function setup(output, custom) {
     if(url.endsWith('/task'))return Response.json({code:0,data:{taskId:calls.length}})
     return sse(typeof output==='function'?output(calls.at(-1).body):output)
   }
-  const hooks=await ComateAuthPlugin({}, {fetchImpl,timeoutMs:2000})
+  const hooks=await ComateAuthPlugin({}, {fetchImpl,timeoutMs:2000,...options})
   const loader=await hooks.auth.loader(async()=>auth)
   const fetchChat=chat=>loader.fetch('https://unused/v1/chat/completions',{body:JSON.stringify({model:'live-model',messages:[{role:'user',content:'hello'}],...chat})})
   return {hooks,calls,fetchChat}
@@ -26,6 +26,38 @@ const tools=[{type:'function',function:{name:'echo',parameters:{type:'object',pr
 test('cloud live catalog and alias resolution keep our capability projection',async()=>{
  const x=await setup([answer({delta:'ok',end:true})]);const models=await x.hooks.provider.models({id:'comate',models:{}},{auth});assert.equal(models['live-model'].capabilities.reasoning,true);await x.fetchChat({model:'comate/alias'});assert.equal(x.calls.at(-1).body.modelKey,'live-model')
 })
+test('an explicit enterprise origin serves the catalog and inference', async () => {
+  const privateOrigin = 'http://enterprise.example:8090'
+  const x = await setup([answer({delta:'enterprise reply',end:true})], undefined, {privateOrigin})
+  const config = {}
+  await x.hooks.config(config)
+  assert.equal(config.provider.comate.api, privateOrigin + '/v1')
+  const loader = await x.hooks.auth.loader(async () => auth)
+  assert.equal(loader.baseURL, privateOrigin + '/v1')
+  const models = await x.hooks.provider.models({id:'comate',models:{}}, {auth})
+  assert.ok(models['live-model'])
+  const response = await x.fetchChat({model:'alias'})
+  assert.equal(response.status, 200)
+  assert.match(await response.text(), /enterprise reply/)
+  assert.deepEqual(x.calls.map(({url}) => new URL(url).pathname.split('/').at(-1)),
+    ['available', 'conversation', 'task', 'execute'])
+  assert.equal(x.calls.at(-1).body.modelKey, 'live-model')
+})
+
+test('a configured enterprise origin is not retried on the public service', async () => {
+  const x = await setup([], () => new Response('', {status:503}),
+    {privateOrigin:'https://enterprise.example'})
+  assert.equal((await x.fetchChat({})).status, 502)
+  assert.equal(x.calls.length, 1)
+  assert.equal(new URL(x.calls[0].url).origin, 'https://enterprise.example')
+})
+
+for (const privateOrigin of ['', 'enterprise.example', 'https://enterprise.example/path',
+  'https://user@enterprise.example', 'ftp://enterprise.example', 'https://enterprise.example?key=value']) {
+  test(`rejects an invalid enterprise origin (${privateOrigin})`, async () => {
+    await assert.rejects(ComateAuthPlugin({}, {privateOrigin}), /privateOrigin/)
+  })
+}
 for(const stream of [false,true])test(`cloud tool call fragments round trip through our parser (stream=${stream})`,async()=>{
  const x=await setup(body=>{const name=body.tools[0].function.name;return [event('FUNCTION_CALL_START',{text:'first'},name),event('FUNCTION_CALL_PARAMS_APPEND',{text:' second'},name),event('FUNCTION_CALL_END',{},name),answer({end:true})]});const r=await x.fetchChat({tools,tool_choice:'required',stream});assert.equal(r.status,200);const text=await r.text();assert.match(text,/echo/);assert.match(text,/first second/);assert.doesNotMatch(text,/comate_client_/)
 })

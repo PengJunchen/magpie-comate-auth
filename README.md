@@ -100,10 +100,20 @@ magpie plugin list
 magpie plugin use github:PengJunchen/magpie-comate-auth comate
 ```
 
-也支持手工输入 license。宿主会保存凭据；对话、系统提示、工具定义、图片和客户端工具结果会发往
-`https://comate.baidu.com`。插件只读 Comate 设置，不修改该文件；macOS 默认位置为
+也支持手工输入 license。宿主会保存凭据。插件只读 Comate 设置，macOS 默认位置为
 `~/Library/Application Support/Comate/User/settings.json`，可用绝对路径 `COMATE_SETTINGS_PATH` 覆盖。
 Windows/Linux 的路径有单元测试，但尚未完成本版本原机验收。
+
+默认将模型目录、对话、工具定义、图片和客户端工具结果发送到 `https://comate.baidu.com`。
+企业专线部署可为该插件明确设置 `privateOrigin`。填入与桌面端实际使用的企业服务一致的
+HTTP(S) origin，例如 `https://comate.example.com:8443`。设置应用于本插件下的所有账号，
+请使用该部署签发的凭据。模型目录和推理都会走指定入口。连接失败时直接返回错误。
+
+```sh
+magpie plugin options github:PengJunchen/magpie-comate-auth '{"privateOrigin":"https://comate.example.com:8443"}'
+```
+
+设置后从 Magpie 的 Comate 模型目录选择企业端返回的模型。Harness 应使用相同的模型 ID。
 
 ## 工具和续聊
 
