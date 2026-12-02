@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { normalizeArguments } from "./tool-schema.mjs"
+import { clientArguments, normalizeArguments } from "./tool-schema.mjs"
 
 export const MAX_TOOL_CALLS = 64
 export const MAX_TOOL_TEXT_CHARS = 256 * 1024
@@ -221,7 +221,8 @@ function validateCalls(value, spec) {
     }
     const target = spec.tools.find(tool => spec.byName.get(tool.function.name) === originalName)
     try {
-      args = normalizeArguments(args, target.function.parameters ?? {})
+      const schema = target.function.parameters ?? {}
+      args = normalizeArguments(clientArguments(args, schema), schema)
     } catch (error) {
       return { invalid: error.message }
     }

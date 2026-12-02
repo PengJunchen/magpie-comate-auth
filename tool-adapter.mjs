@@ -2,7 +2,7 @@
 // compatible shell tool. Never execute it here or widen caller permissions.
 const quote = text => "'" + text.replaceAll("'", "'\\''") + "'"
 
-import { normalizeArguments, ToolArgumentError } from "./tool-schema.mjs"
+import { clientArguments, normalizeArguments, ToolArgumentError } from "./tool-schema.mjs"
 import { SHELL_TOOLS, RENAMED_TOOLS } from "./tool-profiles.mjs"
 import { isSearchCall, searchCall } from "./tool-search.mjs"
 
@@ -137,18 +137,19 @@ function adaptClientToolCall(call, spec) {
   const profile = RENAMED_TOOLS.find(profile => profile.native.includes(call.name))
   const errors = []
   if (direct) {
-    try { return finish(direct, profile && direct.schema.properties ? renameFields(call.input, profile, direct) : call.input) } catch (error) { errors.push(error) }
+    const input = clientArguments(call.input, direct.schema)
+    try { return finish(direct, profile && direct.schema.properties ? renameFields(input, profile, direct) : input) } catch (error) { errors.push(error) }
   }
   if (profile) {
     for (const candidate of profile.client) {
       const target = targets.find(target => target.name === candidate)
       if (!target) continue
-      try { return finish(target, renameFields(call.input, profile, target)) } catch (error) { errors.push(error) }
+      try { return finish(target, renameFields(clientArguments(call.input, target.schema), profile, target)) } catch (error) { errors.push(error) }
     }
   }
   const strategy = STRATEGIES.find(strategy => strategy.matches(call))
   if (strategy) {
-    try { return strategy.adapt(call, spec) }
+    try { return strategy.adapt({ ...call, input: clientArguments(call.input, direct?.schema) }, spec) }
     catch (error) {
       if (!(error instanceof ToolArgumentError) || !errors.every(previous => previous instanceof ToolArgumentError)) throw error
       errors.push(error)
@@ -250,9 +251,7 @@ function filteredDirectoryCommand(operand, depth, ignores) {
 
 function commandCall(call, spec) {
   const allowed = new Set(["command", "cmd", "description", "explanation", "cwd", "workdir", "working_directory", "target_directory", "timeoutMs", "timeout_ms", "run_in_background", "is_background", "should_wait"])
-  // Comate can include its parameter status on a completed native call.
-  // The client gets only its execution fields. Continuation keeps the original call.
-  const unknown = Object.keys(call.input).filter(key => key !== "current_parameter_status" && !allowed.has(key))
+  const unknown = Object.keys(call.input).filter(key => !allowed.has(key))
   if (unknown.length) throw new ToolArgumentError("Comate shell call contains unsupported options: " + unknown.join(", "))
   const commands = [call.input.command, call.input.cmd].filter(value => value !== undefined)
   if (!commands.length || commands.some(value => typeof value !== "string" || !value.trim() || value.includes("\0")) || new Set(commands).size > 1) throw new ToolArgumentError("Comate shell call requires a nonempty, unambiguous command")

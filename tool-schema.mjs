@@ -13,6 +13,15 @@ export class ToolArgumentError extends Error {
 }
 const fail = (path, message) => { throw new ToolArgumentError(`Tool arguments ${path}: ${message}`) }
 
+// Project vendor arguments to the client's contract. Keep the original
+// native call intact so its tool result can be correlated on continuation.
+export function clientArguments(input, schema) {
+  const status = "current_parameter_status"
+  if (!object(input) || !Object.hasOwn(input, status) || Object.hasOwn(schema?.properties ?? {}, status)) return input
+  const { [status]: _, ...projected } = input
+  return projected
+}
+
 export function normalizeArguments(value, schema = {}) {
   function visit(input, rule, path, depth) {
     if (depth > 32) fail(path, "maximum nesting exceeded")
