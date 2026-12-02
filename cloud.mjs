@@ -15,8 +15,8 @@ const VERSION = "1.8.0"
 const str = value => typeof value === "string" ? value : ""
 const frame = value => `data: ${JSON.stringify(value)}\n\n`
 const MAX_SESSIONS = 64
-// Per client request: initial execute, one tool contract correction, and
-// at most one completed-but-incomplete-text formatting turn. No POST replay.
+// Per request: initial execute, one contract correction, and one last attempt
+// for a missing shell command or a completed-but-incomplete text block.
 const MAX_FORMAT_REGENERATIONS = 1
 const MAX_EXECUTES_PER_REQUEST = 3
 const SMALL_NEXT_CALL = "Choose the smallest complete next call and return its entire JSON object and closing marker before stopping. Prefer a small incremental operation supported by the offered schema instead of a large inline file body or batch. Never omit required arguments, invent append flags, or execute/split operations yourself."
@@ -244,11 +244,11 @@ export function cloudHooks(hooks, options = {}, shared) {
         const response = await post(API + "/execute", executeInput, a, signal, true)
         // New validation feedback, never a replay of a user query or actual
         // client result. Text formatting failures have no native result ID.
-        const correctContract = async (results, correctionFormat, formatFeedback, textOnly) => {
+        const correctContract = async (results, correctionFormat, formatFeedback, preferText) => {
           signal.throwIfAborted()
           const corrected = await post(API + "/execute", {
             ...executeInput, query: formatFeedback, contexts: [], toolUseResults: results,
-            tools: textOnly ? [] : executeInput.tools,
+            tools: preferText ? [] : executeInput.tools,
             systemReminder: nativeInstructions(request.toolSpec, true) + correctionFormat,
             isFirstQuery: false, isUserQuery: Boolean(formatFeedback),
           }, a, signal, true)
@@ -346,9 +346,10 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
     // names, reasoning, credentials or arbitrary upstream fields are retained.
     const diagnostics = {version:1, execute_attempts:1, max_executes:MAX_EXECUTES_PER_REQUEST, format_regenerations:0, client_max_tokens:requested(chat.max_tokens), client_max_completion_tokens:requested(chat.max_completion_tokens), client_output_limit_forwarded:false, turns:[]}
     try {
-      let format = "", formatRegenerations = 0, textOnly = false
+      let format = "", formatRegenerations = 0, preferText = false, lastShellAttempt = false
       for (let correction = 0; ; correction++) {
-        const turn = {phase:correction === 0 ? "initial" : formatRegenerations ? "format_regeneration" : "contract_correction", events:0, answer_chars:0, answer_bytes:0, reasoning_chars:0, native_calls:0, rejected_calls:0, pending_native_calls:0, terminal_answer:false, provider_stop:"not_reported", outcome:"stream_open"}
+        const phase = correction === 0 ? "initial" : formatRegenerations ? "format_regeneration" : lastShellAttempt ? "shell_command_retry" : "contract_correction"
+        const turn = {phase, events:0, answer_chars:0, answer_bytes:0, reasoning_chars:0, native_calls:0, rejected_calls:0, pending_native_calls:0, terminal_answer:false, provider_stop:"not_reported", outcome:"stream_open"}
         diagnostics.turns.push(turn)
         const live = new Map(), completed = [], rejected = [], batch = []
         const nativeStart = nativeCalls.length
@@ -366,7 +367,8 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
           }
           if (content.type === "EXCEPTION" || content.type === "TOOL") throw new Error(`Comate cloud stopped: ${content.type}`)
           if (content.type.startsWith("FUNCTION_CALL_")) {
-            if (textOnly) throw new Error("Comate returned a native tool call during a text-only correction")
+            // Comate may still emit native frames with an empty tools list.
+            // Assemble and validate them against the original client contract.
             for (const tool of detail.toolUse ?? []) {
               if (!str(tool.id)) throw new Error("Cloud tool call has no id")
               const call = live.get(tool.id) ?? { id: tool.id, name: str(tool.name), input: {} }
@@ -414,13 +416,21 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
               if (live.size) throw new Error("Comate ended with incomplete tool arguments")
               if (rejected.length) {
                 turn.outcome = "native_contract_rejected"
-                if (correction || !spec.parallel && batch.length > 1) throw rejected[0].error
+                const missingShellCommand = batch.length === 1 && rejected[0].error.missingShellCommand === true
+                lastShellAttempt = correction === 1 && preferText && missingShellCommand
+                if ((correction && !lastShellAttempt) || (!spec.parallel && batch.length > 1)) throw rejected[0].error
                 // No native call has reached the client. Reject the entire
                 // pending batch truthfully before asking for a corrected plan.
                 nativeCalls.length = nativeStart
-                textOnly = batch.length === 1 && rejected[0].error.missingShellCommand === true
+                preferText = missingShellCommand
                 format = correctionFormat(spec)
-                if (textOnly) format += "\nThe native shell call did not include a command. Do not issue a native call. Use the text block to return the exact command for the requested operation, with all required arguments, or explain why the command is unavailable."
+                if (preferText) format += "\nThe native shell call did not include a command. Use the text block to return the exact command for the requested operation, with all required arguments, or explain why the command is unavailable."
+                if (lastShellAttempt) {
+                  formatFeedback = JSON.stringify({
+                    role: "system",
+                    content: "Adapter validation feedback: the last shell call was missing its command. No client tool ran. This is the final correction. Return a complete client tool block using the exact markers and arguments in the current systemReminder. If you cannot determine the command, explain the limitation when tool_choice permits. Wait for real client results.",
+                  })
+                }
                 const names = clientToolContract(spec).functions.map(tool => tool.name)
                 results = batch.map(call => {
                   const failure = rejected.find(item => item.call.id === call.id)
@@ -438,7 +448,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 const parsed = parseToolCalls(correctionText, spec)
                 turn.block = blockSummary(correctionText, spec)
                 if (parsed.invalid) turn.outcome = "invalid_text"
-                if (parsed.invalid === "the model returned an incomplete tool call block" && !batch.length && formatRegenerations < MAX_FORMAT_REGENERATIONS) {
+                if (parsed.invalid === "the model returned an incomplete tool call block" && !batch.length && correction + 1 < MAX_EXECUTES_PER_REQUEST && formatRegenerations < MAX_FORMAT_REGENERATIONS) {
                   // Only a terminal ANSWER with no pending native calls is
                   // eligible. Do not guess missing JSON, replay results, or
                   // fabricate a native ID for rejected text. The entire text
@@ -473,7 +483,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
         if (!results) throw new Error("Comate stream ended before its completion event")
         if (correction + 1 >= MAX_EXECUTES_PER_REQUEST) throw new Error("Comate correction execute budget exhausted")
         diagnostics.execute_attempts++
-        body = await correctContract(results, format, formatFeedback, textOnly)
+        body = await correctContract(results, format, formatFeedback, preferText)
       }
     } catch (error) {
       const last = diagnostics.turns.at(-1)

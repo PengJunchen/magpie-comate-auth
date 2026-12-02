@@ -168,6 +168,64 @@ test('a text correction with a blank shell command still fails before dispatch',
   assert.equal(f.executions().length,2)
 })
 
+test('a valid native Bash correction survives a streamed native start with tools unadvertised',async()=>{
+  const command='printf sidechat_fixture'
+  const id='native-correction'
+  const event=(type,input)=>({content:{type,detail:{toolUse:[{id,name:'bash',input}]}}})
+  const f=await fixture([
+    ()=>[call('bash',{}),done],
+    body=>{
+      assert.deepEqual(body.tools,[])
+      return [
+        event('FUNCTION_CALL_START',{}),
+        event('FUNCTION_CALL_PARAMS_APPEND',{command:'printf '}),
+        event('FUNCTION_CALL_PARAMS_APPEND',{command:'sidechat_fixture'}),
+        event('FUNCTION_CALL_END',{}),
+        done,
+      ]
+    },
+    ()=>answer('observed real client result'),
+  ])
+  const messages=[{role:'user',content:'Execute the synthetic Sidechat fixture'}]
+  const first=await message(await f.request(messages,{stream:true}),true)
+  assert.equal(first.tool_calls.length,1)
+  const tool=first.tool_calls[0]
+  assert.equal(tool.function.name,'bash')
+  assert.deepEqual(JSON.parse(tool.function.arguments),{command})
+  messages.push(first,{role:'tool',tool_call_id:tool.id,content:'actual client result'})
+  await message(await f.request(messages,{stream:true}),true)
+  assert.deepEqual(f.executions()[2].toolUseResults,[{id,name:'bash',params:{command},success:true,message:'actual client result'}])
+  assert.equal(f.calls.filter(call=>call.url.endsWith('/task')).length,1)
+})
+
+test('a second missing native command requests one final explicit correction without replaying older feedback',async()=>{
+  const args={command:'printf sidechat_fixture'}
+  const f=await fixture([
+    ()=>[call('bash',{}),done],
+    ()=>[call('bash',{command:' '},'second-rejected'),done],
+    body=>{
+      assert.deepEqual(body.tools,[])
+      assert.deepEqual(body.contexts,[])
+      assert.equal(body.isUserQuery,true)
+      assert.match(JSON.parse(body.query).content,/final correction/i)
+      assert.deepEqual(body.toolUseResults.map(({id,params,success})=>({id,params,success})),[
+        {id:'second-rejected',params:{command:' '},success:false},
+      ])
+      return toolBlock(body,'bash',args)
+    },
+  ])
+  const msg=await message(await f.request(undefined,{stream:true}),true)
+  assert.equal(msg.tool_calls.length,1)
+  assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments),args)
+  assert.equal(f.executions().length,3)
+})
+
+test('three missing native commands exhaust recovery before dispatch',async()=>{
+  const f=await fixture(['initial','correction','last'].map(id=>()=>[call('bash',{},id),done]))
+  await failure(await f.request(undefined,{stream:true}),true,/requires a nonempty command/)
+  assert.equal(f.executions().length,3)
+})
+
 test('conflicting native commands retain the existing correction and never execute',async()=>{
   const events=()=>[call('bash',{command:'printf left',cmd:'printf right'}),done]
   const f=await fixture([events,events])
