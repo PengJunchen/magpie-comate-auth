@@ -232,7 +232,7 @@ const incompleteShellCorrection=body=>{
   return answer(marker+'[{"name":"bash","arguments":{"command":"printf incomplete')
 }
 
-test('an incomplete text block after two missing commands gets one formatting attempt',async()=>{
+test('an incomplete text block after two missing commands is regenerated in a fresh task',async()=>{
   const args={command:'printf compact_fixture'}
   const f=await fixture([
     ()=>[call('bash',{},'initial-missing'),done],
@@ -243,7 +243,8 @@ test('an incomplete text block after two missing commands gets one formatting at
       assert.deepEqual(body.toolUseResults,[])
       assert.deepEqual(body.contexts,[])
       assert.equal(body.isUserQuery,true)
-      assert.match(JSON.parse(body.query).content,/incomplete tool-call block/)
+      assert.equal(body.isFirstQuery,true)
+      assert.match(body.query,/"role":"user".*Execute a local synthetic command/)
       assert.ok(!body.query.includes('printf incomplete'))
       return toolBlock(body,'bash',args)
     },
@@ -255,7 +256,8 @@ test('an incomplete text block after two missing commands gets one formatting at
   const tool=first.tool_calls[0]
   assert.deepEqual(JSON.parse(tool.function.arguments),args)
   assert.equal(f.executions().length,4)
-  assert.equal(f.executions()[3].taskId,f.executions()[0].taskId)
+  assert.notEqual(f.executions()[3].taskId,f.executions()[0].taskId)
+  assert.notEqual(f.executions()[3].conversationId,f.executions()[0].conversationId)
   messages.push(first,{role:'tool',tool_call_id:tool.id,content:'actual local result'})
   assert.match((await message(await f.request(messages,{stream:true}),true)).content,/actual result received/)
   assert.equal(f.executions()[4].toolUseResults.length,0)
@@ -271,6 +273,8 @@ test('a second incomplete shell correction fails atomically after four executes'
   ])
   await failure(await f.request(undefined,{stream:true}),true,/incomplete tool call block \(format regeneration budget exhausted\)/)
   assert.equal(f.executions().length,4)
+  assert.notEqual(f.executions()[3].taskId,f.executions()[2].taskId)
+  assert.equal(f.calls.filter(entry=>entry.url.endsWith('/task')).length,2)
 })
 
 test('conflicting native commands retain the existing correction and never execute',async()=>{

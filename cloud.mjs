@@ -15,8 +15,8 @@ const VERSION = "1.8.0"
 const str = value => typeof value === "string" ? value : ""
 const frame = value => `data: ${JSON.stringify(value)}\n\n`
 const MAX_SESSIONS = 64
-// Normally three executes suffice. After argument recovery consumes the third
-// execute, the final slot can regenerate an incomplete block or start a fresh task.
+// Normally three executes suffice. If the third execute still fails after
+// argument recovery, the remaining attempt uses a fresh task.
 const MAX_FORMAT_REGENERATIONS = 1
 const DEFAULT_EXECUTE_LIMIT = 3
 const SMALL_NEXT_CALL = "Choose the smallest complete next call and return its entire JSON object and closing marker before stopping. Prefer a small incremental operation supported by the offered schema instead of a large inline file body or batch. Never omit required arguments, invent append flags, or execute/split operations yourself."
@@ -264,7 +264,7 @@ export function cloudHooks(hooks, options = {}, shared) {
         const recoverInFreshTask = async () => {
           signal.throwIfAborted()
           const spec = request.toolSpec
-          const systemReminder = nativeInstructions(spec, true) + correctionFormat(spec)
+          const systemReminder = nativeInstructions(spec, true) + correctionFormat(spec) + "\nWhen issuing a call, put the opening marker, the complete JSON array, and the closing marker on one line without commentary or Markdown fences."
           const allContexts = await upload(imagesFrom(normalized.images), a, signal, uploadedImages)
           target = await startTask()
           const response = await post(API + "/execute", {
@@ -368,7 +368,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
     try {
       let format = "", formatRegenerations = 0, preferText = false, lastArgumentAttempt = false, freshRecovery = false
       for (let correction = 0; ; correction++) {
-        const phase = correction === 0 ? "initial" : freshRecovery ? "fresh_argument_recovery" : formatRegenerations ? "format_regeneration" : lastArgumentAttempt ? "argument_retry" : "contract_correction"
+        const phase = correction === 0 ? "initial" : freshRecovery ? (formatRegenerations ? "fresh_format_recovery" : "fresh_argument_recovery") : formatRegenerations ? "format_regeneration" : lastArgumentAttempt ? "argument_retry" : "contract_correction"
         const turn = {phase, events:0, answer_chars:0, answer_bytes:0, reasoning_chars:0, native_calls:0, rejected_calls:0, pending_native_calls:0, native_input_fields:0, native_command_frames:0, missing_argument_calls:0, terminal_answer:false, provider_stop:"not_reported", outcome:"stream_open"}
         diagnostics.turns.push(turn)
         const live = new Map(), completed = [], rejected = [], batch = []
@@ -504,6 +504,10 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                   // response was withheld; ask for a complete replacement.
                   formatRegenerations++
                   diagnostics.format_regenerations = formatRegenerations
+                  if (lastArgumentAttempt) {
+                    restartTask = true
+                    break
+                  }
                   results = []
                   if (!format) format = correctionFormat(spec)
                   if (invalidMarker) {
