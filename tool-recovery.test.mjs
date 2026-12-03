@@ -411,3 +411,22 @@ test('a repeated stale marker ends with an error without exposing the block',asy
   assert.doesNotMatch(raw,/hidden-fixture|MAGPIE_TOOL_CALLS|"tool_calls"/)
   assert.equal(f.executions().length,2)
 })
+
+test('a missing argument in a parallel batch can recover when the next attempt is also missing',async()=>{
+  const f=await fixture([
+    ()=>[{content:{type:'ANSWER',detail:{delta:'Checking the fixtures. '}}},call('read',{path:'held.txt'},'held'),call('bash',{},'missing'),done],
+    body=>{
+      assert.deepEqual(body.toolUseResults.map(result=>[result.id,result.success]),[['held',false],['missing',false]])
+      return [call('bash',{},'missing-again'),done]
+    },
+    body=>{
+      assert.deepEqual(body.toolUseResults.map(result=>[result.id,result.success]),[['missing-again',false]])
+      return toolBlock(body,'bash',{command:'printf complete'})
+    },
+  ])
+  const first=await message(await f.request(undefined,{stream:true,max_completion_tokens:128000}),true)
+  assert.equal(first.tool_calls.length,1)
+  assert.equal(first.tool_calls[0].function.name,'bash')
+  assert.deepEqual(JSON.parse(first.tool_calls[0].function.arguments),{command:'printf complete'})
+  assert.equal(f.executions().length,3)
+})

@@ -431,7 +431,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
               if (live.size) throw new Error("Comate ended with incomplete tool arguments")
               if (rejected.length) {
                 turn.outcome = "native_contract_rejected"
-                const missingArgument = batch.length === 1 && rejected[0].error.missingArgument === true
+                const missingArgument = rejected.every(({error}) => error.missingArgument === true)
                 lastArgumentAttempt = correction === 1 && preferText && missingArgument
                 if ((correction && !lastArgumentAttempt) || (!spec.parallel && batch.length > 1)) throw rejected[0].error
                 // No native call has reached the client. Reject the entire
