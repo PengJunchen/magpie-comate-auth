@@ -34,13 +34,14 @@ const nativeEnd = (id, call) => ({
   content: { type: 'FUNCTION_CALL_END', detail: { toolUse: [{ id, ...call }] } },
 })
 
-async function fixture(outputs) {
+async function fixture(outputs, { tools = [read] } = {}) {
   const executions = []
+  const starts = { conversation: 0, task: 0 }
   const hooks = await ComateAuthPlugin({}, {
     fetchImpl: async (url, init) => {
       const body = JSON.parse(init.body)
-      if (url.endsWith('/conversation')) return Response.json({ code: 0, data: { id: 11 } })
-      if (url.endsWith('/task')) return Response.json({ code: 0, data: { taskId: 22 } })
+      if (url.endsWith('/conversation')) { starts.conversation++; return Response.json({ code: 0, data: { id: 11 } }) }
+      if (url.endsWith('/task')) { starts.task++; return Response.json({ code: 0, data: { taskId: 22 } }) }
       assert.ok(url.endsWith('/execute'), `unexpected fixture URL ${url}`)
       const output = outputs[executions.length]
       assert.ok(output, `unexpected extra execute #${executions.length + 1}`)
@@ -52,9 +53,9 @@ async function fixture(outputs) {
   const loader = await hooks.auth.loader(async () => ({ type: 'api', key: 'synthetic-license' }))
   const request = (messages = user, extra = {}) => loader.fetch('https://fixture.invalid/v1/chat/completions', {
     headers: { 'x-magpie-comate-session': 'cloud-correction-recovery' },
-    body: JSON.stringify({ model: 'synthetic', messages, tools: [read], stream: true, ...extra }),
+    body: JSON.stringify({ model: 'synthetic', messages, tools, stream: true, ...extra }),
   })
-  return { executions, request }
+  return { executions, starts, request }
 }
 
 async function success(response, stream = true) {
@@ -339,10 +340,124 @@ for (const toolChoice of ['required', { type: 'function', function: { name: 'rea
   })
 }
 
-for (const toolChoice of ['required', { type: 'function', function: { name: 'read' } }]) {
-  test(`initial prose without a native call cannot satisfy ${typeof toolChoice === 'string' ? toolChoice : 'named'} tool_choice`, async () => {
-    const f = await fixture([answer('I cannot perform that operation without a path.')])
-    await failure(await f.request(user, { tool_choice: toolChoice }), /required|tool call/i)
+const namedRead = { type: 'function', function: { name: 'read' } }
+const write = {
+  type: 'function',
+  function: {
+    name: 'write',
+    parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'], additionalProperties: false },
+  },
+}
+
+for (const stream of [false, true]) for (const toolChoice of ['required', namedRead]) {
+  test(`first-turn missing block gets one same-task text-only correction (${typeof toolChoice === 'string' ? toolChoice : 'named'}, stream=${stream})`, async () => {
+    const prose = ('The selected operation can proceed when the caller supplies the requested file path. ').repeat(12).slice(0, 986)
+    const fragments = Array.from({ length: 199 }, (_, index) => prose.slice(
+      Math.floor(index * prose.length / 199), Math.floor((index + 1) * prose.length / 199),
+    ))
+    assert.equal(fragments.length, 199)
+    assert.equal(fragments.join('').length, 986)
+    const outputs = [
+      fragments.map((delta, index) => ({ content: { type: 'ANSWER', detail: { delta, end: index === fragments.length - 1 } } })),
+      body => textBlock(body, [{ name: 'read', arguments: { path: 'scratch/corrected.txt' } }]),
+    ]
+    const f = await fixture(outputs)
+
+    const result = await success(await f.request(user, { stream, tool_choice: toolChoice }), stream)
+    assert.equal(result.tool_calls.length, 1)
+    assert.equal(result.tool_calls[0].function.name, 'read')
+    assert.deepEqual(JSON.parse(result.tool_calls[0].function.arguments), { path: 'scratch/corrected.txt' })
+    assert.equal(f.executions.length, 2)
+    assert.deepEqual(f.starts, { conversation: 1, task: 1 })
+    assert.equal(f.executions[1].conversationId, f.executions[0].conversationId)
+    assert.equal(f.executions[1].taskId, f.executions[0].taskId)
+    assert.deepEqual(f.executions[1].tools, [], 'the retry must be text-only')
+    assert.deepEqual(f.executions[1].contexts, [], 'the retry must not replay user input contexts')
+    assert.deepEqual(f.executions[1].toolUseResults, [], 'the retry must not replay tool results')
+    assert.doesNotMatch(f.executions[1].query, /Inspect the synthetic fixture/)
+    assert.match(f.executions[1].systemReminder, /MAGPIE_TOOL_CALLS/)
+    assert.match(f.executions[1].systemReminder, /"name":"read"/)
+    assert.doesNotMatch(f.executions[1].systemReminder, /comate_client_|native alias may|supported native function aliases|explain the limitation|answer normally without markers/i)
+  })
+}
+
+for (const stream of [false, true]) for (const toolChoice of ['required', namedRead]) {
+  test(`first-turn standalone offered tool envelope is accepted without a correction (${typeof toolChoice === 'string' ? toolChoice : 'named'}, stream=${stream})`, async () => {
+    const envelope = {
+      role: 'assistant',
+      content: null,
+      tool_calls: [{ type: 'function', function: { name: 'read', arguments: JSON.stringify({ path: 'scratch/standalone.txt' }) } }],
+    }
+    const f = await fixture([answer(JSON.stringify(envelope))])
+
+    const result = await success(await f.request(user, { stream, tool_choice: toolChoice }), stream)
+    assert.equal(result.tool_calls.length, 1)
+    assert.equal(result.tool_calls[0].function.name, 'read')
+    assert.deepEqual(JSON.parse(result.tool_calls[0].function.arguments), { path: 'scratch/standalone.txt' })
     assert.equal(f.executions.length, 1)
   })
 }
+
+for (const stream of [false, true]) for (const toolChoice of ['required', namedRead]) {
+  test(`a validated native call may accompany ordinary commentary (${typeof toolChoice === 'string' ? toolChoice : 'named'}, stream=${stream})`, async () => {
+    const f = await fixture([
+      [native('native-with-commentary', { path: 'scratch/native.txt' }), ...answer('Reading the requested file now.')],
+    ])
+
+    const result = await success(await f.request(user, { stream, tool_choice: toolChoice }), stream)
+    assert.equal(result.tool_calls.length, 1)
+    assert.deepEqual(JSON.parse(result.tool_calls[0].function.arguments), { path: 'scratch/native.txt' })
+    assert.equal(result.content, '', 'forced choice emits the validated call without incidental prose')
+    assert.equal(f.executions.length, 1)
+  })
+}
+
+for (const stream of [false, true]) for (const toolChoice of ['required', namedRead]) {
+  test(`repeated ordinary prose still fails after one bounded correction (${typeof toolChoice === 'string' ? toolChoice : 'named'}, stream=${stream})`, async () => {
+    const f = await fixture([
+      answer('I cannot perform that operation without a path.'),
+      answer('I still cannot perform that operation without a path.'),
+    ])
+
+    await failure(await f.request(user, { stream, tool_choice: toolChoice }), /required tool call/i, stream)
+    assert.equal(f.executions.length, 2)
+    assert.deepEqual(f.starts, { conversation: 1, task: 1 })
+    assert.equal(f.executions[1].conversationId, f.executions[0].conversationId)
+    assert.equal(f.executions[1].taskId, f.executions[0].taskId)
+    assert.deepEqual(f.executions[1].tools, [])
+    assert.deepEqual(f.executions[1].contexts, [])
+    assert.deepEqual(f.executions[1].toolUseResults, [])
+  })
+}
+
+for (const stream of [false, true]) test(`named recovery rejects a different offered function (${stream})`, async () => {
+  const f = await fixture([
+    answer('Use the named function.'),
+    body => textBlock(body, [{ name: 'write', arguments: { path: 'scratch/no.txt', content: 'no' } }]),
+  ], { tools: [read, write] })
+
+  await failure(await f.request(user, { stream, tool_choice: namedRead }), /does not match tool_choice/i, stream)
+  assert.equal(f.executions.length, 2)
+  assert.deepEqual(f.executions[1].toolUseResults, [])
+})
+
+for (const stream of [false, true]) test(`required recovery rejects an unoffered function name (${stream})`, async () => {
+  const f = await fixture([
+    answer('Use one of the available client functions.'),
+    body => textBlock(body, [{ name: 'delete_file', arguments: { path: 'scratch/no.txt' } }]),
+  ])
+
+  await failure(await f.request(user, { stream, tool_choice: 'required' }), /tool name was not offered/i, stream)
+  assert.equal(f.executions.length, 2)
+  assert.deepEqual(f.executions[1].toolUseResults, [])
+})
+
+for (const stream of [false, true]) test(`text and native calls with different arguments remain a conflict (${stream})`, async () => {
+  const f = await fixture([[
+    native('native-text-conflict', { path: 'scratch/native.txt' }),
+    ...answer(JSON.stringify([{ name: 'read', arguments: { path: 'scratch/text.txt' } }])),
+  ]])
+
+  await failure(await f.request(user, { stream, tool_choice: 'required' }), /conflicting native and text tool calls/i, stream)
+  assert.equal(f.executions.length, 1)
+})

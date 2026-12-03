@@ -20,6 +20,7 @@ const MAX_SESSIONS = 64
 const MAX_FORMAT_REGENERATIONS = 1
 const DEFAULT_EXECUTE_LIMIT = 3
 const SMALL_NEXT_CALL = "Choose the smallest complete next call and return its entire JSON object before stopping. Prefer a small incremental operation supported by the offered schema instead of a large inline file body or batch. Never omit required arguments, invent append flags, or execute/split operations yourself."
+const REQUIRED_TOOL_BLOCK_MISSING = "the model did not return the required tool call block"
 
 export function enterpriseOrigin(value) {
   try {
@@ -35,9 +36,27 @@ function correctionFormat(spec, terminalJson = false) {
   if (!spec.enabled) return "\nDo not emit any tool-call markers. Return an ordinary answer using the information already available."
   // nativeInstructions already carries the original client names and schemas.
   // Do not duplicate them with a second, alias-only text adapter contract.
+  const clientNames = clientToolContract(spec).functions.map(tool => tool.name)
+  const exampleName = spec.choice === "named"
+    ? spec.requiredName
+    : clientNames.length === 1 ? clientNames[0] : ""
+  const nameField = exampleName ? JSON.stringify(exampleName) : '"<exact offered client name>"'
+  const nameRule = exampleName
+    ? `Use the exact offered function name ${JSON.stringify(exampleName)}.`
+    : "Replace the name placeholder with an exact offered client function name."
+  const endTag = terminalJson ? "" : spec.endTag
+  const example = `${spec.startTag}[{"name":${nameField},"arguments":<actual arguments matching schema>}]${endTag}`
   const count = spec.parallel ? "Prefer one next call." : "Return at most one call."
   const end = terminalJson ? "End immediately after the final JSON square bracket." : `Finish with the closing marker ${spec.endTag}.`
-  return `\nFor this correction, use only the original client names in Client tool contract (JSON). A rejected internal tool is unavailable unless the client later offers it. Output one complete block: ${spec.startTag} followed by a compact JSON array of {"name":"an offered client name","arguments":{...}}. ${end} Arguments must match that client's schema. ${count} ${SMALL_NEXT_CALL} Wait for actual client results. If tool_choice permits and no call is needed or possible, answer normally without markers.`
+  const selection = spec.choice === "named"
+    ? `Call exactly ${JSON.stringify(spec.requiredName)}.`
+    : spec.choice === "required"
+      ? "Choose the applicable offered client function. A tool call is mandatory."
+      : "If a call is useful, choose an offered client function."
+  const proseRule = spec.choice === "auto"
+    ? "If no call is needed or possible, answer normally without markers."
+    : "Do not answer in prose instead of making the required call."
+  return `\nFor this correction, use only exact original client function names from Client tool contract (JSON), never a generated alias or Comate provider tool. Output only one complete block using this template: ${example} ${nameRule} Replace the arguments placeholder with a complete JSON object matching that function's schema. A rejected internal tool is unavailable unless the client later offers it. Do not invent a function name or marker. ${selection} ${end} ${SMALL_NEXT_CALL} Wait for actual client results. ${proseRule}`
 }
 
 function blockSummary(text, spec) {
@@ -226,11 +245,24 @@ function nativeInstructions(spec, textCorrection = false) {
   const choice = spec.choice === "required" ? "You must return at least one offered function call." : spec.choice === "named" ? `You must call only ${JSON.stringify(spec.requiredName)}.` : spec.choice === "none" ? "Do not call any function." : "Call an offered function when needed."
   const contract = clientToolContract(spec)
   const names = contract.functions.map(tool => tool.name)
+  const capabilityRule = spec.choice === "required" || spec.choice === "named"
+    ? "A mandatory tool call cannot be replaced with an explanation of a limitation; never invent a function or unsupported arguments."
+    : "If no offered function or listed equivalent can express the operation, explain the limitation."
+  const functionNamesRule = textCorrection
+    ? "Only the exact original client names below are valid in this text correction; do not use aliases."
+    : "The client schemas and supported native function aliases are explicit below. Prefer the client name when available; otherwise a listed native alias may request the same client capability using its native arguments, which the adapter maps and validates."
   const todo = actionTodoSchema(spec) ? " Client todo_write takes one action at a time. The native todos array has different semantics. When the adapter supplies a correction marker, follow that correction format." : ""
   const format = textCorrection ? "For this correction, use the client text-call format below and return a complete block; never simulate results." : "Use structured native function requests, not textual tool markers or simulated results."
-  return `You are serving a remote client. Interpret the JSON-lines transcript by its roles and answer its latest turn. ${format} The client alone executes tools after validation; wait for its actual results. Available client function names: ${JSON.stringify(names)}. The client schemas and supported native function aliases are explicit below. Prefer the client name when available; otherwise a listed native alias may request the same client capability using its native arguments, which the adapter maps and validates. Never use provider-side TOOL execution. Do not invent functions, undeclared fields or capabilities. If no offered function or listed equivalent can express the operation, explain the limitation. ${choice} ${spec.parallel ? "" : "Call at most one function."}${todo}\nClient tool contract (JSON): ${JSON.stringify(contract)}`
+  return `You are serving a remote client. Interpret the JSON-lines transcript by its roles and answer its latest turn. ${format} The client alone executes tools after validation; wait for its actual results. Available client function names: ${JSON.stringify(names)}. ${functionNamesRule} Never use provider-side TOOL execution. Do not invent functions, undeclared fields or capabilities. ${capabilityRule} ${choice} ${spec.parallel ? "" : "Call at most one function."}${todo}\nClient tool contract (JSON): ${JSON.stringify(contract)}`
 }
 const textContent = content => typeof content === "string" ? content : Array.isArray(content) ? content.map(part => str(part?.text)).join("") : str(content?.text)
+
+function plainCommentary(value) {
+  const text = str(value).trim()
+  if (!text || /^[\[{`]/.test(text) || /<\|\/?MAGPIE_TOOL_CALLS\b|MAGPIE_TOOL_CALLS/i.test(text)) return false
+  try { JSON.parse(text); return false } catch {}
+  return true
+}
 
 export function cloudHooks(hooks, options = {}, shared) {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
@@ -507,7 +539,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
     let executeLimit = DEFAULT_EXECUTE_LIMIT
     const diagnostics = {version:1, execute_attempts:1, max_executes:executeLimit, format_regenerations:0, client_max_tokens:requested(chat.max_tokens), client_max_completion_tokens:requested(chat.max_completion_tokens), client_output_limit_forwarded:false, turns:[]}
     try {
-      let format = "", formatRegenerations = 0, preferText = false, lastArgumentAttempt = false, terminalJson = false
+      let format = "", formatRegenerations = 0, preferText = false, lastArgumentAttempt = false, terminalJson = false, missingBlockRecovery = false
       for (let correction = 0; ; correction++) {
         const phase = correction === 0 ? "initial" : terminalJson ? "terminal_json_recovery" : formatRegenerations ? "format_regeneration" : lastArgumentAttempt ? "argument_retry" : "contract_correction"
         const turn = {phase, events:0, answer_chars:0, answer_bytes:0, reasoning_chars:0, native_calls:0, rejected_calls:0, pending_native_calls:0, native_input_fields:0, native_command_frames:0, missing_argument_calls:0, terminal_answer:false, provider_stop:"not_reported", outcome:"stream_open"}
@@ -591,14 +623,16 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 const missingArgument = rejected.every(({error}) => error.missingArgument === true)
                 if (!spec.parallel && batch.length > 1) throw rejected[0].error
                 nextTerminalJson = lastArgumentAttempt && missingArgument && correction + 1 < executeLimit
-                lastArgumentAttempt = correction === 1 && preferText && missingArgument
+                lastArgumentAttempt = !missingBlockRecovery && correction === 1 && preferText && missingArgument
                 if (correction && !lastArgumentAttempt && !nextTerminalJson) throw rejected[0].error
                 // No native call has reached the client. Reject the entire
                 // pending batch truthfully before asking for a corrected plan.
                 nativeCalls.length = nativeStart
                 preferText = missingArgument
                 format = correctionFormat(spec, nextTerminalJson)
-                if (preferText) format += "\nThe previous tool call omitted required arguments. Use the client schema and supply all values needed for the requested operation, or explain what information is missing."
+                if (preferText) format += spec.choice === "required" || spec.choice === "named"
+                  ? "\nThe previous tool call omitted required arguments. Use the client schema and supply all values needed for the requested operation."
+                  : "\nThe previous tool call omitted required arguments. Use the client schema and supply all values needed for the requested operation, or explain what information is missing."
                 if (lastArgumentAttempt) {
                   executeLimit = DEFAULT_EXECUTE_LIMIT + MAX_FORMAT_REGENERATIONS
                   diagnostics.max_executes = executeLimit
@@ -627,9 +661,42 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 break
               }
               if (hasText) {
-                const parsed = initialText
+                let parsed = initialText
                   ? initialText.finish()
                   : parseToolCalls(correctionText, spec, { terminalJson, correctionOnly: true })
+                let discardNativeCommentary = false
+                const forcedChoice = spec.choice === "required" || spec.choice === "named"
+                const source = initialText ? parsed.original ?? "" : correctionText
+                if (initialText && forcedChoice && parsed.invalid === REQUIRED_TOOL_BLOCK_MISSING) {
+                  const recovered = parseToolCalls(source, spec, { correctionOnly: true })
+                  if (!recovered.invalid) {
+                    parsed = recovered
+                  } else if (recovered.invalid === REQUIRED_TOOL_BLOCK_MISSING && completed.length && plainCommentary(source)) {
+                    // A validated native call already satisfies forced choice. Drop its incidental
+                    // prose so downstream strict parsing receives the canonical call block.
+                    parsed = { ...recovered, calls: [], text: source, content: source, invalid: "" }
+                    discardNativeCommentary = true
+                  } else if (recovered.invalid === REQUIRED_TOOL_BLOCK_MISSING && !completed.length) {
+                    // The first response contained no complete offered call. Ask once on this
+                    // existing task, with no replayed user query, contexts, or tool results.
+                    missingBlockRecovery = true
+                    preferText = true
+                    format = correctionFormat(spec)
+                    formatFeedback = JSON.stringify({
+                      role: "system",
+                      content: `Adapter validation feedback: the first response did not contain a complete offered tool call, so no client tool ran. Continue this same task and return one complete client text-call block using the exact name and schema below. ${spec.choice === "named" ? `Call exactly ${JSON.stringify(spec.requiredName)}.` : "Choose one applicable offered client function."} Do not answer with prose, invent an alias or marker, or claim that a client tool ran.`,
+                    })
+                    results = []
+                    turn.outcome = "missing_required_block_recovery"
+                    break
+                  } else {
+                    // Keep schema, name, marker, and envelope conflicts fail closed.
+                    parsed = recovered
+                  }
+                } else if (!initialText && forcedChoice && parsed.invalid === REQUIRED_TOOL_BLOCK_MISSING && completed.length && plainCommentary(source)) {
+                  parsed = { ...parsed, calls: [], content: source, invalid: "" }
+                  discardNativeCommentary = true
+                }
                 if (correction || parsed.original) turn.block = blockSummary(parsed.original ?? correctionText, spec)
                 if (parsed.invalid) turn.outcome = "invalid_text"
                 const invalidMarker = parsed.invalid === INVALID_TOOL_MARKER
@@ -638,6 +705,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                   : retryableCorrectionFormat(parsed.invalid)
                 const canRegenerateFormat = retryableFormat
                   && !batch.length && correction + 1 < executeLimit && formatRegenerations < MAX_FORMAT_REGENERATIONS
+                  && !missingBlockRecovery
                 if (canRegenerateFormat) {
                   // Only a terminal ANSWER with no pending native calls is
                   // eligible. Do not guess missing JSON, replay results, or
@@ -700,7 +768,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                   if (unmatched.length) throw new Error("Conflicting native and text tool calls")
                 } else completed.push(...validated)
                 const text = initialText ? parsed.text : parsed.content
-                if (text) yield frame({ kind: "text-delta", delta: text })
+                if (text && !discardNativeCommentary) yield frame({ kind: "text-delta", delta: text })
               }
               if (!hasText && !completed.length) throw new Error("Comate completed without an answer or tool call")
               if (completed.length) yield frame({ kind: "text-delta", delta: spec.startTag + JSON.stringify(completed) + spec.endTag })
