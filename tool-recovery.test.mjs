@@ -370,3 +370,44 @@ for(const [name,key] of [['grep','pattern'],['lookup_record','recordId']]) {
     assert.equal(f.executions().length,3)
   })
 }
+
+for (const stream of [false,true]) test('a stale protocol block is regenerated and never exposed as an answer (stream='+stream+')', async()=>{
+  const jobTool={type:'function',function:{name:'job_output',parameters:{type:'object',properties:{job_id:{type:'string'}},required:['job_id'],additionalProperties:false}}}
+  const stale='<|MAGPIE_TOOL_CALLS:previous|>[{"name":"job_output","arguments":{"job_id":"stale-id"}}]<|/MAGPIE_TOOL_CALLS:previous|>'
+  const f=await fixture([
+    ()=>[{content:{type:'ANSWER',detail:{delta:stale.slice(0,13)}}},...answer(stale.slice(13))],
+    body=>{
+      assert.deepEqual(body.toolUseResults,[])
+      assert.deepEqual(body.contexts,[])
+      assert.match(JSON.parse(body.query).content,/invalid request marker/)
+      assert.ok(!body.query.includes('stale-id'))
+      return toolBlock(body,'job_output',{job_id:'fresh-id'})
+    },
+  ])
+  const result=await message(await f.request(undefined,{stream,tools:[jobTool]}),stream)
+  assert.equal(result.tool_calls.length,1)
+  assert.deepEqual(JSON.parse(result.tool_calls[0].function.arguments),{job_id:'fresh-id'})
+  assert.ok(!result.content?.includes('MAGPIE_TOOL_CALLS'))
+  assert.equal(f.executions().length,2)
+})
+
+test('a tool block with tools disabled is replaced only with prose',async()=>{
+  const stale='<|MAGPIE_TOOL_CALLS:previous|>[{"name":"read","arguments":{"path":"stale.txt"}}]<|/MAGPIE_TOOL_CALLS:previous|>'
+  const f=await fixture([()=>answer(stale),body=>{
+    assert.deepEqual(body.tools,[])
+    assert.match(body.systemReminder,/Do not call any function/)
+    return answer('ordinary replacement')
+  }])
+  const result=await message(await f.request(undefined,{stream:true,tool_choice:'none'}),true)
+  assert.equal(result.tool_calls,undefined)
+  assert.equal(result.content,'ordinary replacement')
+})
+
+test('a repeated stale marker ends with an error without exposing the block',async()=>{
+  const stale='<|MAGPIE_TOOL_CALLS:obsolete|>[{"name":"read","arguments":{"path":"hidden-fixture"}}]<|/MAGPIE_TOOL_CALLS:obsolete|>'
+  const f=await fixture([()=>answer(stale),()=>answer(stale)])
+  const raw=await (await f.request(undefined,{stream:true})).text()
+  assert.match(raw,/invalid request marker/)
+  assert.doesNotMatch(raw,/hidden-fixture|MAGPIE_TOOL_CALLS|"tool_calls"/)
+  assert.equal(f.executions().length,2)
+})

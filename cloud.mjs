@@ -2,7 +2,7 @@
 // Only the calling client executes local tools. No desktop-service fallback.
 import { randomUUID } from "node:crypto"
 import * as discovery from "./discovery.mjs"
-import { buildQuery, COMATE_QUOTA_ERROR, events, MAX_TOOL_TEXT_CHARS, parseToolCalls } from "./protocol.mjs"
+import { buildQuery, COMATE_QUOTA_ERROR, events, MAX_TOOL_TEXT_CHARS, INVALID_TOOL_MARKER, parseToolCalls, ToolTextParser } from "./protocol.mjs"
 import { normalizeMessages, imagesFrom } from "./images.mjs"
 import { clientToolCall, clientToolContract, UnofferedToolError, ToolContractError } from "./tool-adapter.mjs"
 import { SESSION_HEADER, sessionKey, historyHash, catalogHash, continuation, nativeResults } from "./cloud-session.mjs"
@@ -32,6 +32,7 @@ export function enterpriseOrigin(value) {
 }
 
 function correctionFormat(spec) {
+  if (!spec.enabled) return "\nDo not emit any tool-call markers. Return an ordinary answer using the information already available."
   // nativeInstructions already carries the original client names and schemas.
   // Do not duplicate them with a second, alias-only text adapter contract.
   const count = spec.parallel ? "Prefer one next call." : "Return at most one call."
@@ -249,7 +250,7 @@ export function cloudHooks(hooks, options = {}, shared) {
           const corrected = await post(API + "/execute", {
             ...executeInput, query: formatFeedback, contexts: [], toolUseResults: results,
             tools: preferText ? [] : executeInput.tools,
-            systemReminder: nativeInstructions(request.toolSpec, true) + correctionFormat,
+            systemReminder: nativeInstructions(request.toolSpec, request.toolSpec.enabled) + correctionFormat,
             isFirstQuery: false, isUserQuery: Boolean(formatFeedback),
           }, a, signal, true)
           return corrected.body
@@ -354,6 +355,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
         diagnostics.turns.push(turn)
         const live = new Map(), completed = [], rejected = [], batch = []
         const nativeStart = nativeCalls.length
+        const initialText = correction ? null : new ToolTextParser(spec)
         let hasText = false, results, correctionText = "", formatFeedback = ""
         for await (const event of events(timedBytes(body, controller, signal, idle))) {
           turn.events++
@@ -420,7 +422,9 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
               if (correction) {
                 correctionText += detail.delta
                 if (correctionText.length > MAX_TOOL_TEXT_CHARS) throw new Error("Correction text is too large")
-              } else yield frame({ kind: "text-delta", delta: detail.delta })
+              } else {
+                for (const part of initialText.push(detail.delta)) yield frame({ kind: "text-delta", delta: part.text })
+              }
             }
             if (detail.end === true) {
               turn.terminal_answer = true
@@ -457,11 +461,12 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 })
                 break
               }
-              if (correction && hasText) {
-                const parsed = parseToolCalls(correctionText, spec)
-                turn.block = blockSummary(correctionText, spec)
+              if (hasText) {
+                const parsed = initialText ? initialText.finish() : parseToolCalls(correctionText, spec)
+                if (correction || parsed.original) turn.block = blockSummary(parsed.original ?? correctionText, spec)
                 if (parsed.invalid) turn.outcome = "invalid_text"
-                if (parsed.invalid === "the model returned an incomplete tool call block" && !batch.length && correction + 1 < executeLimit && formatRegenerations < MAX_FORMAT_REGENERATIONS) {
+                const invalidMarker = parsed.invalid === INVALID_TOOL_MARKER
+                if ((invalidMarker || parsed.invalid === "the model returned an incomplete tool call block") && !batch.length && correction + 1 < executeLimit && formatRegenerations < MAX_FORMAT_REGENERATIONS) {
                   // Only a terminal ANSWER with no pending native calls is
                   // eligible. Do not guess missing JSON, replay results, or
                   // fabricate a native ID for rejected text. The entire text
@@ -469,12 +474,22 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                   formatRegenerations++
                   diagnostics.format_regenerations = formatRegenerations
                   results = []
+                  if (!format) format = correctionFormat(spec)
+                  if (invalidMarker) {
+                    preferText = true
+                    format = correctionFormat(spec)
+                    formatFeedback = JSON.stringify({
+                      role: "system",
+                      content: "Adapter validation feedback: the previous output used an invalid request marker. No client tool ran. Do not copy markers or repeat preceding prose. Continue using the current tool contract and the exact markers in systemReminder if tools are allowed, or respond with ordinary prose.",
+                    })
+                    break
+                  }
                   formatFeedback = JSON.stringify({role:"system", content:`Adapter validation feedback: the previous response contained an incomplete tool-call block and was rejected in full before dispatch. No client tool ran from that response. This is the final formatting attempt for this request. Regenerate a complete response from the beginning. When issuing a call, output only the opening marker, a compact JSON array on one line matching the client schema, and the closing marker. ${SMALL_NEXT_CALL} Do not continue the truncated block, replay previous tool results, or claim execution. If no offered tool can express the operation, explain the limitation when tool_choice permits.`})
                   break
                 }
                 if (parsed.invalid) {
                   const exhausted = formatRegenerations && parsed.invalid === "the model returned an incomplete tool call block" ? " (format regeneration budget exhausted)" : ""
-                  throw new Error(`Invalid correction tool block: ${parsed.invalid}${exhausted}`)
+                  throw new Error(`Invalid ${correction ? "correction " : ""}tool block: ${parsed.invalid}${exhausted}`)
                 }
                 const actionTodo = actionTodoSchema(spec) && parsed.calls.some(call => call.name === "todo_write")
                 if (parsed.calls.length && completed.length || actionTodo && parsed.calls.length !== 1) {
@@ -482,7 +497,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 }
                 const validated = parsed.calls.map(call => ({name:call.name, arguments:JSON.parse(call.arguments)}))
                 completed.push(...validated)
-                const text = parsed.calls.length ? parsed.content : correctionText
+                const text = initialText ? parsed.text : parsed.content
                 if (text) yield frame({ kind: "text-delta", delta: text })
               }
               if (!hasText && !completed.length) throw new Error("Comate completed without an answer or tool call")

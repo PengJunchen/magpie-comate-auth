@@ -236,13 +236,25 @@ function validateCalls(value, spec) {
   return { calls, content: "" }
 }
 
+// The prefix is reserved on the wire, even when this request has no tools.
+const TOOL_MARKER_PREFIXES = ["<|MAGPIE_TOOL_CALLS:", "<|/MAGPIE_TOOL_CALLS:"]
+export const INVALID_TOOL_MARKER = "the model returned a tool call with an invalid request marker"
+
+function toolMarkerAt(text) {
+  return text.search(/<\|\/?MAGPIE_TOOL_CALLS:/)
+}
+
 export function parseToolCalls(text, spec) {
   const value = string(text)
+  const markerAt = toolMarkerAt(value)
+  if (markerAt >= 0 && (!spec?.enabled || !value.startsWith(spec.startTag, markerAt))) {
+    return { calls: [], content: "", invalid: INVALID_TOOL_MARKER }
+  }
   if (!spec?.enabled) return { calls: [], content: value, invalid: "" }
   const auto = spec.choice === "auto"
   const trimmed = value.trim()
   const source = auto ? value : trimmed
-  const start = auto ? source.indexOf(spec.startTag) : (trimmed.startsWith(spec.startTag) ? 0 : -1)
+  const start = auto ? markerAt : (trimmed.startsWith(spec.startTag) ? 0 : -1)
   if (start < 0) {
     return auto
       ? { calls: [], content: value, invalid: "" }
@@ -285,7 +297,7 @@ export class ToolTextParser {
   constructor(spec) {
     this.spec = spec
     this.requiresTool = spec?.choice === "required" || spec?.choice === "named"
-    this.mode = spec?.enabled ? (this.requiresTool ? "required" : "search") : "text"
+    this.mode = this.requiresTool ? "required" : "search"
     this.pending = ""
     this.overflow = false
     this.limit = MAX_TOOL_TEXT_CHARS + (spec?.startTag?.length || 0) + (spec?.endTag?.length || 0)
@@ -294,7 +306,6 @@ export class ToolTextParser {
   push(value) {
     const text = string(value)
     if (!text) return []
-    if (this.mode === "text") return [{ text }]
 
     if (this.mode === "required") {
       if (this.overflow) return []
@@ -318,10 +329,10 @@ export class ToolTextParser {
       return []
     }
 
-    // Auto mode searches the whole stream for this request's exact marker. Keep only a
-    // possible marker prefix in memory so ordinary assistant text can continue to stream.
+    // Buffer any reserved marker, including stale markers split across chunks.
+    // Exact marker and schema checks happen before forwarding the candidate.
     const combined = this.pending + text
-    const markerAt = combined.indexOf(this.spec.startTag)
+    const markerAt = toolMarkerAt(combined)
     if (markerAt >= 0) {
       const output = combined.slice(0, markerAt)
       this.mode = "candidate"
@@ -332,10 +343,10 @@ export class ToolTextParser {
       return output ? [{ text: output }] : []
     }
 
-    const maxKeep = Math.min(this.spec.startTag.length - 1, combined.length)
+    const maxKeep = Math.min(TOOL_MARKER_PREFIXES[1].length - 1, combined.length)
     let keep = 0
     for (let length = maxKeep; length > 0; length -= 1) {
-      if (combined.endsWith(this.spec.startTag.slice(0, length))) {
+      if (TOOL_MARKER_PREFIXES.some(prefix => length < prefix.length && combined.endsWith(prefix.slice(0, length)))) {
         keep = length
         break
       }
@@ -353,13 +364,6 @@ export class ToolTextParser {
       const parsed = parseToolCalls(source, this.spec)
       if (parsed.invalid) return { text: "", calls: [], invalid: parsed.invalid, original: source }
       return { text: "", calls: parsed.calls || [], invalid: "", original: source }
-    }
-    if (this.mode === "text") {
-      return {
-        text: "",
-        calls: [],
-        invalid: this.spec?.choice === "required" || this.spec?.choice === "named" ? "the model did not return the required tool call block" : "",
-      }
     }
     if (this.mode === "search") {
       const output = this.pending
