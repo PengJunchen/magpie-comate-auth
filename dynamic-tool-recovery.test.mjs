@@ -157,7 +157,8 @@ for (const stream of [false,true]) for (const mode of ['text','native']) test(`o
   const next = f.executions[3]
   if(mode==='native') assert.deepEqual(next.toolUseResults,[{id:'accepted-native',name:'read',params:{path:'scratch.txt'},success:true,message:'Synthetic actual read result'}])
   else {
-    assert.equal(next.isFirstQuery,true)
+    assert.equal(next.isFirstQuery,false)
+    assert.equal(next.taskId,initial.taskId)
     assert.deepEqual(next.toolUseResults,[])
     assert.ok(next.query.includes(call.id))
     assert.ok(next.query.includes('Synthetic actual read result'))

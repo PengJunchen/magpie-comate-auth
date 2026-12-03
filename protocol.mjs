@@ -244,7 +244,7 @@ function toolMarkerAt(text) {
   return text.search(/<\|\/?MAGPIE_TOOL_CALLS:/)
 }
 
-export function parseToolCalls(text, spec) {
+export function parseToolCalls(text, spec, { terminalJson = false } = {}) {
   const value = string(text)
   const markerAt = toolMarkerAt(value)
   if (markerAt >= 0 && (!spec?.enabled || !value.startsWith(spec.startTag, markerAt))) {
@@ -263,7 +263,8 @@ export function parseToolCalls(text, spec) {
 
   const end = source.trimEnd().length
   const endTagAt = end - spec.endTag.length
-  if (endTagAt < start + spec.startTag.length || source.slice(endTagAt, end) !== spec.endTag) {
+  const closed = endTagAt >= start + spec.startTag.length && source.slice(endTagAt, end) === spec.endTag
+  if (!closed && !terminalJson) {
     const firstEndTagAt = source.indexOf(spec.endTag, start + spec.startTag.length)
     return {
       calls: [],
@@ -275,14 +276,14 @@ export function parseToolCalls(text, spec) {
   }
 
   const bodyStart = start + spec.startTag.length
-  const body = source.slice(bodyStart, endTagAt).trim()
+  const body = source.slice(bodyStart, closed ? endTagAt : end).trim()
   if (body.length > MAX_TOOL_TEXT_CHARS) return { calls: [], content: value, invalid: "tool call block is too large" }
 
   let parsed
   try {
     parsed = JSON.parse(body)
   } catch {
-    return { calls: [], content: value, invalid: "the model returned invalid tool call JSON" }
+    return { calls: [], content: value, invalid: closed ? "the model returned invalid tool call JSON" : "the model returned an incomplete tool call block" }
   }
   const validated = validateCalls(parsed, spec)
   if (validated.invalid) return { ...validated, content: value }

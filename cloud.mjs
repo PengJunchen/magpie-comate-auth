@@ -15,11 +15,11 @@ const VERSION = "1.8.0"
 const str = value => typeof value === "string" ? value : ""
 const frame = value => `data: ${JSON.stringify(value)}\n\n`
 const MAX_SESSIONS = 64
-// Normally three executes suffice. If the third execute still fails after
-// argument recovery, the remaining attempt uses a fresh task.
+// The final argument recovery attempt accepts a complete JSON array at the
+// terminal event so the model does not also have to emit a closing marker.
 const MAX_FORMAT_REGENERATIONS = 1
 const DEFAULT_EXECUTE_LIMIT = 3
-const SMALL_NEXT_CALL = "Choose the smallest complete next call and return its entire JSON object and closing marker before stopping. Prefer a small incremental operation supported by the offered schema instead of a large inline file body or batch. Never omit required arguments, invent append flags, or execute/split operations yourself."
+const SMALL_NEXT_CALL = "Choose the smallest complete next call and return its entire JSON object before stopping. Prefer a small incremental operation supported by the offered schema instead of a large inline file body or batch. Never omit required arguments, invent append flags, or execute/split operations yourself."
 
 export function enterpriseOrigin(value) {
   try {
@@ -31,12 +31,13 @@ export function enterpriseOrigin(value) {
   throw new Error("Comate privateOrigin must be an HTTP(S) origin without a path, credentials, query, or fragment")
 }
 
-function correctionFormat(spec) {
+function correctionFormat(spec, terminalJson = false) {
   if (!spec.enabled) return "\nDo not emit any tool-call markers. Return an ordinary answer using the information already available."
   // nativeInstructions already carries the original client names and schemas.
   // Do not duplicate them with a second, alias-only text adapter contract.
   const count = spec.parallel ? "Prefer one next call." : "Return at most one call."
-  return `\nFor this correction, use only the original client names in Client tool contract (JSON). A rejected internal tool is unavailable unless the client later offers it. Output one complete block: ${spec.startTag} followed by a JSON array of {"name":"an offered client name","arguments":{...}}, followed by ${spec.endTag}. Arguments must match that client's schema. ${count} ${SMALL_NEXT_CALL} Return no prose after the closing marker. Wait for actual client results. If tool_choice permits and no call is needed or possible, answer normally without markers.`
+  const end = terminalJson ? "End immediately after the final JSON square bracket." : `Finish with the closing marker ${spec.endTag}.`
+  return `\nFor this correction, use only the original client names in Client tool contract (JSON). A rejected internal tool is unavailable unless the client later offers it. Output one complete block: ${spec.startTag} followed by a compact JSON array of {"name":"an offered client name","arguments":{...}}. ${end} Arguments must match that client's schema. ${count} ${SMALL_NEXT_CALL} Wait for actual client results. If tool_choice permits and no call is needed or possible, answer normally without markers.`
 }
 
 function blockSummary(text, spec) {
@@ -139,18 +140,15 @@ export function cloudHooks(hooks, options = {}, shared) {
       return value.data
     } finally { clearTimeout(timer) }
   }
-  async function upload(images, account, signal, cache) {
+  async function upload(images, account, signal) {
     const { origin, license } = account
     const uploaded = []
     for (const image of images) {
-      if (!cache.has(image)) {
-        const data = await post(FILE_API + "/upload", { ...image, scene: "Composer", fileData: image.data, data: undefined }, account, signal)
-        const id = typeof data?.id === "number" ? data.id : typeof data?.id === "string" && /^\d+$/.test(data.id) ? Number(data.id) : NaN
-        if (!Number.isSafeInteger(id) || id < 0) throw new Error("Comate image upload returned no valid id")
-        const url = str(data.url) || `${origin}${FILE_API}/stream/${data.id}?authorization=${Buffer.from(license).toString("base64")}`
-        cache.set(image, { id, name: image.fileName, url })
-      }
-      uploaded.push(cache.get(image))
+      const data = await post(FILE_API + "/upload", { ...image, scene: "Composer", fileData: image.data, data: undefined }, account, signal)
+      const id = typeof data?.id === "number" ? data.id : typeof data?.id === "string" && /^\d+$/.test(data.id) ? Number(data.id) : NaN
+      if (!Number.isSafeInteger(id) || id < 0) throw new Error("Comate image upload returned no valid id")
+      const url = str(data.url) || `${origin}${FILE_API}/stream/${data.id}?authorization=${Buffer.from(license).toString("base64")}`
+      uploaded.push({ id: Number(data.id), name: image.fileName, url })
     }
     return uploaded.length ? [{ type: "IMAGE", imageIds: uploaded.map(image => image.id), images: uploaded }] : []
   }
@@ -208,7 +206,12 @@ export function cloudHooks(hooks, options = {}, shared) {
         const previous = continuation(sessions.get(key), chat.messages, catalog)
         const from = previous?.count ?? 0
         const native = previous ? nativeResults(previous, normalized.messages, normalized.images, textContent) : { results: [], indices: new Set() }
-        const newMessages = normalized.messages.slice(from).filter((message, offset) => message.role !== "assistant" && !native.indices.has(from + offset))
+        const newMessages = normalized.messages.slice(from).flatMap((message, offset) => {
+          if (native.indices.has(from + offset)) return []
+          if (message.role !== "assistant") return [message]
+          if (previous?.textCalls?.length) return [{ role: "assistant", content: null, tool_calls: previous.textCalls }]
+          return []
+        })
         const instructions = nativeInstructions(request.toolSpec)
         // Meter the full visible history, even when native continuation sends
         // only a delta. Never count the image's base64 transport as text.
@@ -234,9 +237,8 @@ export function cloudHooks(hooks, options = {}, shared) {
           if (taskId == null) throw new Error("Comate returned no task id")
           return { conversationId, taskId }
         }
-        let target = previous ? { conversationId: previous.conversationId, taskId: previous.taskId } : await startTask()
-        const uploadedImages = new Map()
-        const contexts = await upload(requestImages, a, signal, uploadedImages)
+        const target = previous ? { conversationId: previous.conversationId, taskId: previous.taskId } : await startTask()
+        const contexts = await upload(requestImages, a, signal)
         // Mutating POSTs are never retried silently: an ambiguous network error
         // must not submit the same user query or tool result twice.
         const executeInput = {
@@ -261,20 +263,8 @@ export function cloudHooks(hooks, options = {}, shared) {
           }, a, signal, true)
           return corrected.body
         }
-        const recoverInFreshTask = async () => {
-          signal.throwIfAborted()
-          const spec = request.toolSpec
-          const systemReminder = nativeInstructions(spec, true) + correctionFormat(spec) + "\nWhen issuing a call, put the opening marker, the complete JSON array, and the closing marker on one line without commentary or Markdown fences."
-          const allContexts = await upload(imagesFrom(normalized.images), a, signal, uploadedImages)
-          target = await startTask()
-          const response = await post(API + "/execute", {
-            ...executeInput, ...target, query: systemReminder + transcript(), systemReminder,
-            tools: [], contexts: allContexts, toolUseResults: [], isFirstQuery: true, isUserQuery: true,
-          }, a, signal, true)
-          return response.body
-        }
         const nativeCalls = []
-        const adapted = new Response(cloudBody(response.body, request.toolSpec, nativeCalls, controller, signal, options.streamIdle, usage, correctContract, recoverInFreshTask, chat), { headers: { "content-type": "text/event-stream" } })
+        const adapted = new Response(cloudBody(response.body, request.toolSpec, nativeCalls, controller, signal, options.streamIdle, usage, correctContract, chat), { headers: { "content-type": "text/event-stream" } })
         let committed = false
         let abortListener
         const cleanup = () => {
@@ -289,16 +279,16 @@ export function cloudHooks(hooks, options = {}, shared) {
           async cancel() { this.cancelled = true; cleanup(); controller.abort(); await adapted.body.cancel().catch(() => {}) },
           succeed(calls) {
             const remaining = [...nativeCalls]
-            const pending = []
+            const pending = [], textCalls = []
             for (const call of calls) {
               const index = remaining.findIndex(native => (native.clientName ?? request.toolSpec.byName.get(native.name)) === call.function.name && JSON.stringify(native.clientInput ?? native.input) === call.function.arguments)
               if (index >= 0) pending.push({ ...remaining.splice(index, 1)[0], clientId: call.id })
+              else textCalls.push(call)
             }
             if (remaining.length) throw new Error("Cloud/client tool correlation failed")
-            // Textual calls have no native IDs. Resume with the full client
-            // transcript rather than sending an unmatched native result.
-            if (calls.length !== pending.length) sessions.delete(key)
-            else remember(key, { ...target, pending, catalog, count: chat.messages.length, hash: historyHash(chat.messages) })
+            // Return text-originated results through the query transcript on
+            // this same task. Only native calls have upstream result IDs.
+            remember(key, { ...target, pending, textCalls, catalog, count: chat.messages.length, hash: historyHash(chat.messages) })
             committed = true
             cleanup()
           },
@@ -357,7 +347,7 @@ async function* timedBytes(body, controller, signal, { firstMs = 300_000, idleMs
   }
 }
 
-function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, correctContract, recoverInFreshTask, chat) {
+function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, correctContract, chat) {
   const encoder = new TextEncoder()
   async function* convert() {
     const requested = value => Number.isSafeInteger(value) && value > 0 ? value : null
@@ -366,15 +356,15 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
     let executeLimit = DEFAULT_EXECUTE_LIMIT
     const diagnostics = {version:1, execute_attempts:1, max_executes:executeLimit, format_regenerations:0, client_max_tokens:requested(chat.max_tokens), client_max_completion_tokens:requested(chat.max_completion_tokens), client_output_limit_forwarded:false, turns:[]}
     try {
-      let format = "", formatRegenerations = 0, preferText = false, lastArgumentAttempt = false, freshRecovery = false
+      let format = "", formatRegenerations = 0, preferText = false, lastArgumentAttempt = false, terminalJson = false
       for (let correction = 0; ; correction++) {
-        const phase = correction === 0 ? "initial" : freshRecovery ? (formatRegenerations ? "fresh_format_recovery" : "fresh_argument_recovery") : formatRegenerations ? "format_regeneration" : lastArgumentAttempt ? "argument_retry" : "contract_correction"
+        const phase = correction === 0 ? "initial" : terminalJson ? "terminal_json_recovery" : formatRegenerations ? "format_regeneration" : lastArgumentAttempt ? "argument_retry" : "contract_correction"
         const turn = {phase, events:0, answer_chars:0, answer_bytes:0, reasoning_chars:0, native_calls:0, rejected_calls:0, pending_native_calls:0, native_input_fields:0, native_command_frames:0, missing_argument_calls:0, terminal_answer:false, provider_stop:"not_reported", outcome:"stream_open"}
         diagnostics.turns.push(turn)
         const live = new Map(), completed = [], rejected = [], batch = []
         const nativeStart = nativeCalls.length
         const initialText = correction ? null : new ToolTextParser(spec)
-        let hasText = false, results, correctionText = "", formatFeedback = "", restartTask = false
+        let hasText = false, results, correctionText = "", formatFeedback = "", nextTerminalJson = false
         for await (const event of events(timedBytes(body, controller, signal, idle))) {
           turn.events++
           const content = event?.content
@@ -455,21 +445,14 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 turn.outcome = "native_contract_rejected"
                 const missingArgument = rejected.every(({error}) => error.missingArgument === true)
                 if (!spec.parallel && batch.length > 1) throw rejected[0].error
-                if (lastArgumentAttempt && missingArgument && !freshRecovery && correction + 1 < executeLimit) {
-                  // A task that keeps returning incomplete native calls even
-                  // with no advertised tools gets one independent attempt.
-                  // The withheld batch has never been sent to the client.
-                  nativeCalls.length = nativeStart
-                  restartTask = true
-                  break
-                }
+                nextTerminalJson = lastArgumentAttempt && missingArgument && correction + 1 < executeLimit
                 lastArgumentAttempt = correction === 1 && preferText && missingArgument
-                if (correction && !lastArgumentAttempt) throw rejected[0].error
+                if (correction && !lastArgumentAttempt && !nextTerminalJson) throw rejected[0].error
                 // No native call has reached the client. Reject the entire
                 // pending batch truthfully before asking for a corrected plan.
                 nativeCalls.length = nativeStart
                 preferText = missingArgument
-                format = correctionFormat(spec)
+                format = correctionFormat(spec, nextTerminalJson)
                 if (preferText) format += "\nThe previous tool call omitted required arguments. Use the client schema and supply all values needed for the requested operation, or explain what information is missing."
                 if (lastArgumentAttempt) {
                   executeLimit = DEFAULT_EXECUTE_LIMIT + MAX_FORMAT_REGENERATIONS
@@ -477,6 +460,12 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                   formatFeedback = JSON.stringify({
                     role: "system",
                     content: "Adapter validation feedback: the last call was missing required arguments. No client tool ran. Return one complete client tool block using the exact markers and arguments in the current systemReminder. If you cannot determine the required values, explain the limitation when tool_choice permits. Wait for real client results.",
+                  })
+                }
+                if (nextTerminalJson) {
+                  formatFeedback = JSON.stringify({
+                    role: "system",
+                    content: "Adapter validation feedback: the last call still lacked required arguments. No client tool ran. Continue the existing task with the smallest complete call that makes progress, using the opening marker and complete JSON array specified in systemReminder.",
                   })
                 }
                 const names = clientToolContract(spec).functions.map(tool => tool.name)
@@ -493,7 +482,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 break
               }
               if (hasText) {
-                const parsed = initialText ? initialText.finish() : parseToolCalls(correctionText, spec)
+                const parsed = initialText ? initialText.finish() : parseToolCalls(correctionText, spec, { terminalJson })
                 if (correction || parsed.original) turn.block = blockSummary(parsed.original ?? correctionText, spec)
                 if (parsed.invalid) turn.outcome = "invalid_text"
                 const invalidMarker = parsed.invalid === INVALID_TOOL_MARKER
@@ -504,11 +493,16 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                   // response was withheld; ask for a complete replacement.
                   formatRegenerations++
                   diagnostics.format_regenerations = formatRegenerations
-                  if (lastArgumentAttempt) {
-                    restartTask = true
+                  nextTerminalJson = lastArgumentAttempt
+                  results = []
+                  if (nextTerminalJson) {
+                    format = correctionFormat(spec, true)
+                    formatFeedback = JSON.stringify({
+                      role: "system",
+                      content: "Adapter validation feedback: the previous output contained an incomplete tool-call block. No client tool ran. Continue the existing task. Regenerate the smallest complete next call with the opening marker and JSON array specified in systemReminder, ending at the final square bracket.",
+                    })
                     break
                   }
-                  results = []
                   if (!format) format = correctionFormat(spec)
                   if (invalidMarker) {
                     preferText = true
@@ -543,11 +537,11 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
             }
           }
         }
-        if (!results && !restartTask) throw new Error("Comate stream ended before its completion event")
+        if (!results) throw new Error("Comate stream ended before its completion event")
         if (correction + 1 >= executeLimit) throw new Error("Comate correction execute budget exhausted")
         diagnostics.execute_attempts++
-        freshRecovery = restartTask
-        body = freshRecovery ? await recoverInFreshTask() : await correctContract(results, format, formatFeedback, preferText)
+        terminalJson = nextTerminalJson
+        body = await correctContract(results, format, formatFeedback, preferText)
       }
     } catch (error) {
       const last = diagnostics.turns.at(-1)

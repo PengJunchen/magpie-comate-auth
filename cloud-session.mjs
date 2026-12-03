@@ -16,13 +16,16 @@ export function continuation(previous, messages, catalog) {
 
 export function nativeResults(previous, messages, images, textContent) {
   const pending = previous.pending ?? []
-  if (!pending.length) return { results: [], indices: new Set() }
+  const textIds = new Set((previous.textCalls ?? []).map(call => call.id))
+  if (!pending.length && !textIds.size) return { results: [], indices: new Set() }
   const results = [], indices = new Set(), seen = new Set()
   for (let index = previous.count; index < messages.length; index++) {
     const message = messages[index]
     if (message.role !== "tool") continue
     const call = pending.find(call => call.clientId === message.tool_call_id)
-    if (!call || seen.has(call.clientId)) throw new Error("Tool result ID does not match the pending cloud calls")
+    if ((!call && !textIds.has(message.tool_call_id)) || seen.has(message.tool_call_id)) throw new Error("Tool result ID does not match the pending cloud calls")
+    seen.add(message.tool_call_id)
+    if (!call) continue
     const attachments = images.get(index) ?? []
     if (attachments.length > 1) throw new Error("A native tool result supports one image; return additional images in a user message")
     results.push({
@@ -32,8 +35,7 @@ export function nativeResults(previous, messages, images, textContent) {
       ...(attachments.length ? { result: { type: "image", source: { type: "base64", media_type: attachments[0].contentType, data: attachments[0].data } } } : {}),
     })
     indices.add(index)
-    seen.add(call.clientId)
   }
-  if (results.length !== pending.length) throw new Error("Return all pending tool results before continuing this cloud task")
+  if (seen.size !== pending.length + textIds.size) throw new Error("Return all pending tool results before continuing this cloud task")
   return { results, indices }
 }

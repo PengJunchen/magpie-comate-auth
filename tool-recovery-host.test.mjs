@@ -104,7 +104,8 @@ for(const scenario of ['unoffered','arguments','text','text-format','text-format
   const next=payloads[acceptedIndex]
   if(scenario.startsWith('text')) {
     assert.deepEqual(next.toolUseResults,[])
-    assert.equal(next.isFirstQuery,true)
+    assert.equal(next.isFirstQuery,false)
+    assert.equal(next.conversationId,payloads[0].conversationId)
     assert.ok(next.query.includes(clientCall.id))
     assert.ok(next.query.includes(result))
   } else assert.deepEqual(next.toolUseResults,[{id:'accepted',name:acceptedName,params:acceptedInput,success:true,message:result}])
