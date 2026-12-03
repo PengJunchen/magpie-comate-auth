@@ -660,7 +660,21 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 })
                 break
               }
-              if (hasText) {
+              const hasAnswer = correction ? Boolean(correctionText.trim()) : hasText
+              if (!hasAnswer && !completed.length && lastArgumentAttempt && !terminalJson && correction + 1 < executeLimit) {
+                // The preceding native attempts were rejected. A terminal reasoning-only
+                // reply carries no call or result to send back with the final correction.
+                nextTerminalJson = true
+                format = correctionFormat(spec, true)
+                formatFeedback = JSON.stringify({
+                  role: "system",
+                  content: "Adapter validation feedback: the previous response ended without an answer or tool call. No client tool ran. Continue the existing task using the smallest complete next call and the opening marker and JSON array in systemReminder. If tool_choice permits and a required value is unavailable, explain what is missing in ordinary text.",
+                })
+                results = []
+                turn.outcome = "empty_answer_recovery"
+                break
+              }
+              if (hasAnswer) {
                 let parsed = initialText
                   ? initialText.finish()
                   : parseToolCalls(correctionText, spec, { terminalJson, correctionOnly: true })
@@ -770,7 +784,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 const text = initialText ? parsed.text : parsed.content
                 if (text && !discardNativeCommentary) yield frame({ kind: "text-delta", delta: text })
               }
-              if (!hasText && !completed.length) throw new Error("Comate completed without an answer or tool call")
+              if (!hasAnswer && !completed.length) throw new Error("Comate completed without an answer or tool call")
               if (completed.length) yield frame({ kind: "text-delta", delta: spec.startTag + JSON.stringify(completed) + spec.endTag })
               turn.outcome = "completed"
               yield frame({ type: "task_done", status: "completed" })

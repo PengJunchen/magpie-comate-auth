@@ -227,6 +227,57 @@ test('four missing native commands exhaust recovery before dispatch',async()=>{
   assert.equal(f.calls.filter(call=>call.url.endsWith('/task')).length,1)
 })
 
+const reasoningOnly = () => [
+  {content:{type:'ANSWER',detail:{reasoningDelta:'synthetic private reasoning'}}},
+  done,
+]
+
+for (const stream of [false,true]) test(`a reasoning-only argument retry uses the last same-task execute (stream=${stream})`, async()=>{
+  const args={command:'printf recovered_fixture'}
+  const f=await fixture([
+    ()=>[call('bash',{},'initial-missing'),done],
+    ()=>[call('bash',{command:' '},'correction-missing'),done],
+    reasoningOnly,
+    body=>{
+      assert.deepEqual(body.tools,[])
+      assert.deepEqual(body.contexts,[])
+      assert.deepEqual(body.toolUseResults,[])
+      assert.equal(body.isFirstQuery,false)
+      assert.equal(body.isUserQuery,true)
+      const feedback=JSON.parse(body.query).content
+      assert.match(feedback,/ended without an answer or tool call/)
+      assert.ok(!feedback.includes('synthetic private reasoning'))
+      assert.ok(!feedback.includes('Inspect scratch'))
+      const start=body.systemReminder.match(/<\|MAGPIE_TOOL_CALLS:[\w-]+\|>/)[0]
+      return answer(start+JSON.stringify([{name:'bash',arguments:args}]))
+    },
+  ])
+  const result=await message(await f.request(undefined,{stream}),stream)
+  assert.equal(result.tool_calls.length,1)
+  assert.deepEqual(JSON.parse(result.tool_calls[0].function.arguments),args)
+  const executions=f.executions()
+  assert.equal(executions.length,4)
+  assert.ok(executions.every(body=>body.taskId===executions[0].taskId&&body.conversationId===executions[0].conversationId))
+})
+
+test('a second reasoning-only terminal response exhausts recovery and releases the session for the next question',async()=>{
+  const f=await fixture([
+    ()=>[call('bash',{},'initial-missing'),done],
+    ()=>[call('bash',{command:' '},'correction-missing'),done],
+    reasoningOnly,
+    reasoningOnly,
+    ()=>answer('next question answered'),
+  ])
+  const response=await f.request(undefined,{stream:true})
+  const wire=await response.text()
+  assert.match(wire,/completed without an answer or tool call/)
+  assert.doesNotMatch(wire,/"tool_calls"/)
+  assert.equal(f.executions().length,4)
+  const next=await message(await f.request([{role:'user',content:'Next question'}]),false)
+  assert.equal(next.content,'next question answered')
+  assert.notEqual(f.executions()[4].taskId,f.executions()[0].taskId)
+})
+
 const incompleteShellCorrection=body=>{
   const marker=body.systemReminder.match(/<\|MAGPIE_TOOL_CALLS:[\w-]+\|>/)[0]
   return answer(marker+'[{"name":"bash","arguments":{"command":"printf incomplete')
