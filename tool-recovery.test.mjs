@@ -227,6 +227,33 @@ test('four missing native commands exhaust recovery before dispatch',async()=>{
   assert.equal(f.calls.filter(call=>call.url.endsWith('/task')).length,1)
 })
 
+for (const stream of [false,true]) test(`correction can recover a missing command after two other native validation errors (stream=${stream})`,async()=>{
+  const args={command:'printf recovery_fixture'}
+  const f=await fixture([
+    ()=>[call('bash',{unsupported_option:true},'first-invalid'),call('bash',{unsupported_option:false},'second-invalid'),done],
+    body=>{
+      assert.equal(body.tools.length,tools.length)
+      assert.deepEqual(body.toolUseResults.map(({id,success})=>[id,success]),[['first-invalid',false],['second-invalid',false]])
+      assert.ok(body.toolUseResults.every(result=>result.message.includes('unsupported options')))
+      return [call('bash',{current_parameter_status:'description'},'correction-missing-command'),done]
+    },
+    body=>{
+      assert.deepEqual(body.tools,[])
+      assert.deepEqual(body.contexts,[])
+      assert.deepEqual(body.toolUseResults.map(({id,success})=>[id,success]),[['correction-missing-command',false]])
+      assert.match(JSON.parse(body.query).content,/last call was missing required arguments/)
+      assert.ok(!body.query.includes('Inspect scratch'))
+      return toolBlock(body,'bash',args)
+    },
+  ])
+  const result=await message(await f.request(undefined,{stream}),stream)
+  assert.equal(result.tool_calls.length,1)
+  assert.deepEqual(JSON.parse(result.tool_calls[0].function.arguments),args)
+  const executions=f.executions()
+  assert.equal(executions.length,3)
+  assert.ok(executions.every(body=>body.taskId===executions[0].taskId&&body.conversationId===executions[0].conversationId))
+})
+
 const reasoningOnly = () => [
   {content:{type:'ANSWER',detail:{reasoningDelta:'synthetic private reasoning'}}},
   done,

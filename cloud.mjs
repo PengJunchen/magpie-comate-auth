@@ -623,7 +623,9 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 const missingArgument = rejected.every(({error}) => error.missingArgument === true)
                 if (!spec.parallel && batch.length > 1) throw rejected[0].error
                 nextTerminalJson = lastArgumentAttempt && missingArgument && correction + 1 < executeLimit
-                lastArgumentAttempt = !missingBlockRecovery && correction === 1 && preferText && missingArgument
+                // A correction can turn a different contract error into a missing-argument
+                // error. Base this retry on the calls just rejected, even after a mixed batch.
+                lastArgumentAttempt = !missingBlockRecovery && correction === 1 && missingArgument
                 if (correction && !lastArgumentAttempt && !nextTerminalJson) throw rejected[0].error
                 // No native call has reached the client. Reject the entire
                 // pending batch truthfully before asking for a corrected plan.
