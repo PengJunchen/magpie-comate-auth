@@ -224,7 +224,49 @@ test('four missing native commands exhaust recovery before dispatch',async()=>{
   const f=await fixture(['initial','correction','last','fresh'].map(id=>()=>[call('bash',{},id),done]))
   await failure(await f.request(undefined,{stream:true}),true,/requires a nonempty command/)
   assert.equal(f.executions().length,4)
-  assert.equal(f.calls.filter(call=>call.url.endsWith('/task')).length,1)
+  assert.equal(f.calls.filter(call=>call.url.endsWith('/task')).length,2)
+  assert.deepEqual(f.executions()[3].toolUseResults,[])
+})
+
+for (const stream of [false,true]) test(`repeated native command omissions restart once and keep the client continuation (stream=${stream})`,async()=>{
+  const previousArgs={path:'scratch/previous.txt'}
+  const args={command:'printf fresh_recovery'}
+  const f=await fixture([
+    ()=>[call('read',previousArgs,'previous-read'),done],
+    ...['missing-1','missing-2','missing-3'].map(id=>()=>[call('bash',{current_parameter_status:'description'},id),done]),
+    body=>{
+      assert.equal(body.isFirstQuery,true)
+      assert.equal(body.isUserQuery,true)
+      assert.deepEqual(body.tools,[])
+      assert.deepEqual(body.contexts,[])
+      assert.deepEqual(body.toolUseResults,[])
+      assert.match(body.query,/Synthetic latest request/)
+      assert.match(body.query,/previous actual tool result/)
+      assert.doesNotMatch(body.query,/missing-[123]/)
+      const start=body.systemReminder.match(/<\|MAGPIE_TOOL_CALLS:[\w-]+\|>/)[0]
+      return answer(start+JSON.stringify([{name:'bash',arguments:args}]))
+    },
+    body=>{
+      assert.deepEqual(body.toolUseResults,[])
+      assert.match(body.query,/new actual client result/)
+      assert.doesNotMatch(body.query,/previous actual tool result/)
+      return answer('continued on the fresh task')
+    },
+  ])
+  const messages=[{role:'user',content:'Inspect a synthetic file'}]
+  const previous=await message(await f.request(messages,{stream}),stream)
+  messages.push(previous,{role:'tool',tool_call_id:previous.tool_calls[0].id,content:'previous actual tool result'},{role:'user',content:'Synthetic latest request'})
+  const recovered=await message(await f.request(messages,{stream}),stream)
+  assert.equal(recovered.tool_calls.length,1)
+  assert.deepEqual(JSON.parse(recovered.tool_calls[0].function.arguments),args)
+  const [original,first,second,third,fresh]=f.executions()
+  assert.deepEqual(first.toolUseResults.map(item=>item.id),['previous-read'])
+  assert.ok([first,second,third].every(body=>body.taskId===original.taskId))
+  assert.notEqual(fresh.taskId,original.taskId)
+  assert.notEqual(fresh.conversationId,original.conversationId)
+  messages.push(recovered,{role:'tool',tool_call_id:recovered.tool_calls[0].id,content:'new actual client result'})
+  assert.equal((await message(await f.request(messages,{stream}),stream)).content,'continued on the fresh task')
+  assert.equal(f.executions()[5].taskId,fresh.taskId)
 })
 
 for (const stream of [false,true]) test(`correction can recover a missing command after two other native validation errors (stream=${stream})`,async()=>{

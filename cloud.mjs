@@ -420,7 +420,7 @@ export function cloudHooks(hooks, options = {}, shared) {
           if (taskId == null) throw new Error("Comate returned no task id")
           return { conversationId, taskId }
         }
-        const target = previous ? { conversationId: previous.conversationId, taskId: previous.taskId } : await startTask()
+        let target = previous ? { conversationId: previous.conversationId, taskId: previous.taskId } : await startTask()
         const contexts = await upload(requestImages, a, signal)
         // Mutating POSTs are never retried silently: an ambiguous network error
         // must not submit the same user query or tool result twice.
@@ -446,8 +446,22 @@ export function cloudHooks(hooks, options = {}, shared) {
           }, a, signal, true)
           return corrected.body
         }
+        // A fresh task cannot refer to the old task's attached images or native result IDs.
+        // For text transcripts, keep earlier client results as history and send no receipts.
+        const restartCorrection = normalized.images.size ? null : async format => {
+          signal.throwIfAborted()
+          const systemReminder = nativeInstructions(request.toolSpec, true) + format +
+            "\nReuse actual tool results in the transcript where they answer the latest turn. Do not repeat actions just to reproduce an already returned result."
+          const fresh = await startTask()
+          const response = await post(API + "/execute", {
+            ...executeInput, ...fresh, query: systemReminder + transcript(), systemReminder,
+            tools: [], contexts: [], toolUseResults: [], isFirstQuery: true, isUserQuery: true,
+          }, a, signal, true)
+          target = fresh
+          return response.body
+        }
         const nativeCalls = []
-        const adapted = new Response(cloudBody(response.body, request.toolSpec, nativeCalls, controller, signal, options.streamIdle, usage, correctContract, chat), { headers: { "content-type": "text/event-stream" } })
+        const adapted = new Response(cloudBody(response.body, request.toolSpec, nativeCalls, controller, signal, options.streamIdle, usage, correctContract, chat, restartCorrection), { headers: { "content-type": "text/event-stream" } })
         let committed = false
         let abortListener
         const cleanup = () => {
@@ -530,7 +544,7 @@ async function* timedBytes(body, controller, signal, { firstMs = 300_000, idleMs
   }
 }
 
-function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, correctContract, chat) {
+function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, correctContract, chat, restartCorrection) {
   const encoder = new TextEncoder()
   async function* convert() {
     const requested = value => Number.isSafeInteger(value) && value > 0 ? value : null
@@ -539,15 +553,15 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
     let executeLimit = DEFAULT_EXECUTE_LIMIT
     const diagnostics = {version:1, execute_attempts:1, max_executes:executeLimit, format_regenerations:0, client_max_tokens:requested(chat.max_tokens), client_max_completion_tokens:requested(chat.max_completion_tokens), client_output_limit_forwarded:false, turns:[]}
     try {
-      let format = "", formatRegenerations = 0, preferText = false, lastArgumentAttempt = false, terminalJson = false, missingBlockRecovery = false
+      let format = "", formatRegenerations = 0, preferText = false, lastArgumentAttempt = false, terminalJson = false, missingBlockRecovery = false, restarted = false
       for (let correction = 0; ; correction++) {
-        const phase = correction === 0 ? "initial" : terminalJson ? "terminal_json_recovery" : formatRegenerations ? "format_regeneration" : lastArgumentAttempt ? "argument_retry" : "contract_correction"
+        const phase = correction === 0 ? "initial" : restarted ? "fresh_task_recovery" : terminalJson ? "terminal_json_recovery" : formatRegenerations ? "format_regeneration" : lastArgumentAttempt ? "argument_retry" : "contract_correction"
         const turn = {phase, events:0, answer_chars:0, answer_bytes:0, reasoning_chars:0, native_calls:0, rejected_calls:0, pending_native_calls:0, native_input_fields:0, native_command_frames:0, missing_argument_calls:0, terminal_answer:false, provider_stop:"not_reported", outcome:"stream_open"}
         diagnostics.turns.push(turn)
         const live = new Map(), completed = [], rejected = [], batch = []
         const nativeStart = nativeCalls.length
         const initialText = correction ? null : new ToolTextParser(spec)
-        let hasText = false, results, correctionText = "", formatFeedback = "", nextTerminalJson = false
+        let hasText = false, results, correctionText = "", formatFeedback = "", nextTerminalJson = false, restart = false
         for await (const event of events(timedBytes(body, controller, signal, idle))) {
           turn.events++
           const content = event?.content
@@ -632,6 +646,14 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 nativeCalls.length = nativeStart
                 preferText = missingArgument
                 format = correctionFormat(spec, nextTerminalJson)
+                if (nextTerminalJson && restartCorrection && !restarted && diagnostics.turns.every(turn => turn.answer_chars === 0)) {
+                  // The old task still emits incomplete native calls with tools disabled.
+                  // Leave those undispatched calls behind and use the remaining execute
+                  // for a text correction with the client transcript in a fresh task.
+                  restart = true
+                  results = []
+                  break
+                }
                 if (preferText) format += spec.choice === "required" || spec.choice === "named"
                   ? "\nThe previous tool call omitted required arguments. Use the client schema and supply all values needed for the requested operation."
                   : "\nThe previous tool call omitted required arguments. Use the client schema and supply all values needed for the requested operation, or explain what information is missing."
@@ -798,7 +820,10 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
         if (correction + 1 >= executeLimit) throw new Error("Comate correction execute budget exhausted")
         diagnostics.execute_attempts++
         terminalJson = nextTerminalJson
-        body = await correctContract(results, format, formatFeedback, preferText)
+        if (restart) {
+          restarted = true
+          body = await restartCorrection(format)
+        } else body = await correctContract(results, format, formatFeedback, preferText)
       }
     } catch (error) {
       const last = diagnostics.turns.at(-1)
