@@ -1,6 +1,6 @@
 # Magpie Comate Auth — independent plugin
 
-本地主线开发版本 `0.5.12`。通过 HTTPS 直接请求 Comate 云端，复用这台电脑的 Comate 登录态。
+当前工作树的本地候选版本为 `0.5.24`，尚未发布；公开下载请使用 GitHub Releases 中的正式版本。通过 HTTPS 直接请求 Comate 云端，复用这台电脑的 Comate 登录态。
 不调用 Comate 本地服务的会话、工具执行或取消接口；云端不可用时直接报错。
 本插件独立维护，通过 Magpie 的非官方插件发现机制分发，未获官方市场审核批准。
 仓库是公开的非 fork 项目，并带有 `magpie-plugin` GitHub topic。无需 npm 发布。
@@ -26,7 +26,7 @@ magpie plugin login comate 1
 ### 方式二：下载构建产物，用本地文件夹安装
 
 从 [最新 Release](https://github.com/PengJunchen/magpie-comate-auth/releases/latest) 下载
-`magpie-comate-auth-0.5.12.zip`（附件里的安装包，不是 GitHub 自动生成的 Source code.zip），
+`magpie-comate-auth-<版本>.zip`（附件里的安装包，不是 GitHub 自动生成的 Source code.zip），
 解压到准备长期保留的目录，例如 `~/MagpiePlugins/`：
 
 ```text
@@ -73,14 +73,14 @@ dist/
 │   ├── package.json
 │   ├── index.mjs
 │   └── …
-├── magpie-comate-auth-0.5.12.zip          ← 可直接解压的运行文件
-├── pengjunchen-magpie-comate-auth-0.5.12.tgz
+├── magpie-comate-auth-<package.json-version>.zip ← 可直接解压的运行文件
+├── pengjunchen-magpie-comate-auth-<package.json-version>.tgz
 ├── BUILD-INFO.json
 └── SHA256SUMS
 ```
 
 下载 ZIP 的用户不需要运行 `npm install` 或 `npm run build`；构建命令仅用于完整源码仓库。
-`dist/` 由命令生成，不提交进 Git；可下载产物发布在 Releases。
+`dist/` 由命令生成，不提交进 Git；本地构建不会发布，公开下载包由 GitHub Release 提供。
 
 ### 登录、选模型与确认安装
 
@@ -200,6 +200,16 @@ shell 路径需要客户端环境中可用的 ripgrep；插件不会在后台安
 支持 glob/type、大小写、行号、上下文、跨行和输出分页；无匹配正常返回，非法正则及其他执行错误保留。
 未知选项和没有可用表达能力的请求仍明确报错，不把文件列表、计数和内容三种语义混为一谈。
 这里的 Codex/Claude Code 格式已通过兼容性测试；真实应用的完整联调范围以 VALIDATION.md 为准。
+
+### 当前候选的工具调用兼容
+
+本地候选 `0.5.24` 按客户端 schema 和本次工具选择校验参数。支持 JSON 对象字符串及无歧义的 `arguments`、`input`、`params` 包装；缺少必填参数时不会补默认值。
+
+- **未标记的结构化调用：** 显式纠正轮只识别整条响应本身为完整 JSON 数组或 OpenAI `tool_calls` 的内容；完整响应可整体置于一层 Markdown 围栏中。正文里的 JSON 示例不会作为调用派发。
+- **Nonce 标记调用：** 纠正轮中的标记块须匹配当前请求的 nonce。`auto` 模式允许完整标准标记块前有普通说明。
+- **原生和文本双批：** 只有完整两批按工具名和规范化参数逐项一致，才合并为一次客户端批次并保留原生 ID；不一致时整批拒绝执行。
+
+客户端仍负责工具执行、审批和沙箱。
 
 ### 图片
 

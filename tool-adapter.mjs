@@ -132,8 +132,16 @@ export function clientToolCall(call, spec) {
 
 function adaptClientToolCall(call, spec) {
   if (!spec.enabled) throw new Error(`Comate requested a tool the client did not offer: ${call.name}`)
-  const targets = declared(spec)
-  const name = spec.byName.get(call.name)
+  const originalName = spec.byName.get(call.name)
+  const fullDirect = declared(spec).find(target => target.name === originalName)
+  if (spec.choice === "named" && fullDirect && fullDirect.name !== spec.requiredName) {
+    throw new ToolArgumentError("The call does not match tool_choice")
+  }
+  const selected = spec.choice === "named"
+    ? { ...spec, tools: spec.tools.filter(tool => spec.byName.get(tool.function.name) === spec.requiredName) }
+    : spec
+  const targets = declared(selected)
+  const name = originalName
   const direct = targets.find(target => target.name === name)
   const profile = RENAMED_TOOLS.find(profile => profile.native.includes(call.name))
   const errors = []
@@ -154,7 +162,12 @@ function adaptClientToolCall(call, spec) {
   }
   const strategy = STRATEGIES.find(strategy => strategy.matches(call))
   if (strategy) {
-    try { return strategy.adapt({ ...call, input: clientArguments(call.input, direct?.schema) }, spec) }
+    const inputSchema = direct?.schema ?? (
+      WEB_SEARCH_NAMES.includes(call.name) || isSearchCall(call) || call.name === "list_dir" || call.name === "run_command" || SHELL_TOOLS.some(tool => tool.name === call.name)
+        ? { type: "object" }
+        : undefined
+    )
+    try { return strategy.adapt({ ...call, input: clientArguments(call.input, inputSchema) }, selected) }
     catch (error) {
       if (!(error instanceof ToolArgumentError) || !errors.every(previous => previous instanceof ToolArgumentError)) throw error
       errors.push(error)

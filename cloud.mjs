@@ -64,6 +64,157 @@ function providerStop(detail) {
   if (values.includes("tool_calls")) return "tool_calls"
   return "not_reported"
 }
+
+const record = value => value !== null && typeof value === "object" && !Array.isArray(value)
+const canonical = value => Array.isArray(value)
+  ? value.map(canonical)
+  : record(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]))
+    : value
+const sameJson = (left, right) => JSON.stringify(canonical(left)) === JSON.stringify(canonical(right))
+
+function nativeArgumentObject(value) {
+  if (record(value)) return value
+  if (typeof value !== "string" || value.length > MAX_TOOL_TEXT_CHARS) return null
+  try {
+    const parsed = JSON.parse(value)
+    return record(parsed) ? parsed : null
+  } catch { return null }
+}
+
+function nativeCarrierEqual(left, right) {
+  if (left === right) return true
+  const parsedLeft = nativeArgumentObject(left)
+  const parsedRight = nativeArgumentObject(right)
+  return Boolean(parsedLeft && parsedRight && sameJson(parsedLeft, parsedRight))
+}
+
+const sameNativeFrame = (left, right) => left.id === right.id && left.name === right.name && nativeCarrierEqual(left.input, right.input)
+
+function nativeFrameEntry(tool, openAiEnvelope = false) {
+  if (!record(tool)) throw new Error("Invalid Comate tool call frame")
+  if (openAiEnvelope && tool.type !== undefined && tool.type !== "function") throw new Error("Comate returned a non-function tool frame")
+  const idValues = [tool.id, tool.call_id, tool.callId].filter(value => value !== undefined && value !== null)
+  if (!idValues.length || idValues.some(value => typeof value !== "string" || !value) || idValues.some(value => value !== idValues[0])) {
+    throw new Error("Cloud tool call has no unambiguous id")
+  }
+  const fn = tool.function
+  if (fn !== undefined && !record(fn)) throw new Error("Invalid Comate function frame")
+  const nameValues = [tool.name, fn?.name].filter(value => typeof value === "string" && value)
+  if (nameValues.some(value => value !== nameValues[0])) throw new Error("Conflicting Comate tool names")
+  const carriers = []
+  for (const [source, value] of [
+    ["input", tool.input], ["arguments", tool.arguments], ["params", tool.params],
+    ["function.arguments", fn?.arguments], ["function.input", fn?.input], ["function.params", fn?.params],
+  ]) {
+    if (value === undefined || value === null || value === "") continue
+    if (typeof value !== "string" && !record(value)) throw new Error("Expected a Comate tool argument object or JSON string")
+    if (typeof value === "string" && value.length > MAX_TOOL_TEXT_CHARS) throw new Error("Comate native arguments are too large")
+    carriers.push({ source, value })
+  }
+  if (carriers.some(({ value }) => !nativeCarrierEqual(value, carriers[0].value))) {
+    throw new Error("Conflicting Comate tool argument carriers")
+  }
+  return { id: idValues[0], name: nameValues[0] ?? "", input: carriers[0]?.value }
+}
+
+function nativeFrameEntries(detail) {
+  const sources = ["toolUse", "tool_calls", "toolCalls"].filter(key => detail[key] !== undefined && detail[key] !== null)
+  if (!sources.length) return []
+  const lists = sources.map(key => {
+    const value = detail[key]
+    if (Array.isArray(value)) return value
+    if (record(value)) return Object.values(value)
+    throw new Error("Invalid Comate tool list")
+  })
+  const entries = lists.map((list, index) => list.map(item => nativeFrameEntry(item, sources[index] !== "toolUse")))
+  const nonEmpty = entries.filter(list => list.length)
+  if (!nonEmpty.length) return []
+  if (nonEmpty.slice(1).some(list => list.length !== nonEmpty[0].length || list.some((entry, index) => !sameNativeFrame(entry, nonEmpty[0][index])))) {
+    throw new Error("Conflicting Comate tool frame sources")
+  }
+  return nonEmpty[0]
+}
+
+function mergeNativeArguments(call, input, frameType) {
+  if (input === undefined) return
+  if (typeof input === "string") {
+    const complete = nativeArgumentObject(input)
+    if (frameType === "PARAMS_APPEND") {
+      call.rawInput = (call.rawInput ?? "") + input
+      if (call.rawInput.length > MAX_TOOL_TEXT_CHARS) throw new Error("Comate native arguments are too large")
+      return
+    }
+    if (frameType === "END" && complete) {
+      if (call.completeInput && !sameJson(call.completeInput, complete)) throw new Error("Conflicting Comate tool argument carriers")
+      call.completeInput = complete
+      return
+    }
+    if (frameType === "END" && call.rawInput !== undefined) {
+      call.rawInput += input
+      if (call.rawInput.length > MAX_TOOL_TEXT_CHARS) throw new Error("Comate native arguments are too large")
+      return
+    }
+    if (call.rawInput !== undefined && call.rawInput !== input) {
+      const previous = nativeArgumentObject(call.rawInput)
+      if (complete && previous && sameJson(previous, complete)) return
+      if (complete && !previous) {
+        if (call.completeInput && !sameJson(call.completeInput, complete)) throw new Error("Conflicting Comate tool argument carriers")
+        call.completeInput = complete
+        return
+      }
+      throw new Error("Conflicting Comate tool argument carriers")
+    }
+    call.rawInput = input
+    return
+  }
+
+  if (!record(input)) throw new Error("Expected a Comate tool argument object")
+  if (Object.keys(input).length || frameType === "END") call.hasObjectInput = true
+  const append = frameType === "PARAMS_APPEND" || frameType === "END"
+  for (const [key, value] of Object.entries(input)) {
+    const previous = call.input[key]
+    if (append && typeof previous === "string" && typeof value === "string") call.input[key] = previous + value
+    else call.input[key] = value
+  }
+}
+
+function completedNativeCall(call) {
+  const objectInput = call.input
+  const hasObjectInput = call.hasObjectInput === true
+  let input = objectInput
+  if (call.rawInput !== undefined) {
+    const parsed = nativeArgumentObject(call.rawInput)
+    if (parsed) {
+      if (call.completeInput && !sameJson(parsed, call.completeInput)) throw new Error("Conflicting Comate tool argument carriers")
+      if (hasObjectInput && !sameJson(parsed, objectInput)) throw new Error("Conflicting Comate tool argument carriers")
+      input = parsed
+    } else {
+      if (call.completeInput && hasObjectInput && !sameJson(call.completeInput, objectInput)) {
+        throw new Error("Conflicting Comate tool argument carriers")
+      }
+      const candidate = call.completeInput ?? (hasObjectInput ? objectInput : undefined)
+      const serialized = candidate === undefined ? "" : JSON.stringify(candidate)
+      if (!serialized || !serialized.startsWith(call.rawInput)) {
+        throw new Error("Comate ended with incomplete or conflicting native arguments")
+      }
+      input = candidate
+    }
+  }
+  if (call.completeInput) {
+    if (hasObjectInput && !sameJson(call.completeInput, objectInput)) throw new Error("Conflicting Comate tool argument carriers")
+    if (call.rawInput === undefined && !hasObjectInput) input = call.completeInput
+  }
+  return { id: call.id, name: call.name, input }
+}
+
+function retryableCorrectionFormat(invalid) {
+  return invalid === INVALID_TOOL_MARKER
+    || invalid === "the model returned an incomplete tool call block"
+    || invalid === "the model returned invalid tool call JSON"
+    || invalid === "the model returned trailing text after the tool call block"
+}
+
 function actionTodoSchema(spec) {
   if (!spec.enabled || spec.choice === "named" && spec.requiredName !== "todo_write") return
   const tool = spec.tools.find(entry => spec.byName.get(entry.function.name) === "todo_write")
@@ -379,42 +530,36 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
           if (content.type === "EXCEPTION" || content.type === "TOOL") throw new Error(`Comate cloud stopped: ${content.type}`)
           const frameType = /^(?:FUNCTION|TOOL)_CALL_(START|PARAMS_APPEND|PARAMS_MERGE|END)$/.exec(content.type)?.[1]
           if (frameType) {
-            const items = detail.toolUse ?? []
-            if (typeof items !== "object") throw new Error("Invalid Comate tool list")
-            for (const tool of Object.values(items)) {
-              if (!str(tool?.id)) throw new Error("Cloud tool call has no id")
-              const call = live.get(tool.id) ?? { id: tool.id, name: str(tool.name), input: Object.create(null) }
-              if (tool.name) call.name = tool.name
-              const input = tool.input ?? {}
-              if (typeof input !== "object" || Array.isArray(input)) throw new Error("Expected a Comate tool argument object")
-              // Zulu appends string fragments in both APPEND and END. MERGE
-              // replaces individual fields. A standalone END carries full values.
-              const append = frameType === "PARAMS_APPEND" || frameType === "END"
-              const fields = Object.entries(input)
-              turn.native_input_fields += fields.length
-              if (fields.some(([key, value]) => (key === "command" || key === "cmd") && str(value).trim())) turn.native_command_frames++
-              for (const [key, value] of fields) {
-                const previous = call.input[key]
-                if (append && typeof previous === "string" && typeof value === "string") call.input[key] = previous + value
-                else call.input[key] = value
+            for (const tool of nativeFrameEntries(detail)) {
+              const call = live.get(tool.id) ?? { id: tool.id, name: tool.name, input: Object.create(null) }
+              if (tool.name) {
+                if (call.name && call.name !== tool.name) throw new Error("Conflicting Comate tool names")
+                call.name = tool.name
               }
+              const input = tool.input
+              const inputObject = record(input) ? input : nativeArgumentObject(input)
+              const fieldCount = inputObject ? Object.keys(inputObject).length : input === undefined ? 0 : 1
+              turn.native_input_fields += fieldCount
+              if (inputObject && Object.entries(inputObject).some(([key, value]) => (key === "command" || key === "cmd") && str(value).trim())) turn.native_command_frames++
+              mergeNativeArguments(call, input, frameType)
               live.set(tool.id, call)
               turn.pending_native_calls = live.size
               if (frameType === "END") {
                 if (batch.some(previous => previous.id === call.id)) throw new Error("Cloud reused a tool call id")
-                batch.push(call)
+                const completedCall = completedNativeCall(call)
+                batch.push(completedCall)
                 turn.native_calls++
                 try {
-                  const clientCall = clientToolCall(call, spec)
-                  nativeCalls.push({ ...call, clientName: spec.byName.get(clientCall.name) ?? clientCall.name, clientInput: clientCall.input })
+                  const clientCall = clientToolCall(completedCall, spec)
+                  nativeCalls.push({ ...completedCall, clientName: spec.byName.get(clientCall.name) ?? clientCall.name, clientInput: clientCall.input })
                   completed.push({ name: clientCall.name, arguments: clientCall.input })
                 } catch (error) {
                   if (!(error instanceof UnofferedToolError || error instanceof ToolContractError)) throw error
-                  rejected.push({ call, error })
+                  rejected.push({ call: completedCall, error })
                   turn.rejected_calls++
                   if (error.missingArgument === true) turn.missing_argument_calls++
                 }
-                usage.tool(call)
+                usage.tool(completedCall)
                 live.delete(tool.id)
                 turn.pending_native_calls = live.size
                 if (completed.length + rejected.length > 64) throw new Error("Too many cloud tool calls")
@@ -482,11 +627,18 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 break
               }
               if (hasText) {
-                const parsed = initialText ? initialText.finish() : parseToolCalls(correctionText, spec, { terminalJson })
+                const parsed = initialText
+                  ? initialText.finish()
+                  : parseToolCalls(correctionText, spec, { terminalJson, correctionOnly: true })
                 if (correction || parsed.original) turn.block = blockSummary(parsed.original ?? correctionText, spec)
                 if (parsed.invalid) turn.outcome = "invalid_text"
                 const invalidMarker = parsed.invalid === INVALID_TOOL_MARKER
-                if ((invalidMarker || parsed.invalid === "the model returned an incomplete tool call block") && !batch.length && correction + 1 < executeLimit && formatRegenerations < MAX_FORMAT_REGENERATIONS) {
+                const retryableFormat = initialText
+                  ? invalidMarker || parsed.invalid === "the model returned an incomplete tool call block"
+                  : retryableCorrectionFormat(parsed.invalid)
+                const canRegenerateFormat = retryableFormat
+                  && !batch.length && correction + 1 < executeLimit && formatRegenerations < MAX_FORMAT_REGENERATIONS
+                if (canRegenerateFormat) {
                   // Only a terminal ANSWER with no pending native calls is
                   // eligible. Do not guess missing JSON, replay results, or
                   // fabricate a native ID for rejected text. The entire text
@@ -509,23 +661,44 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                     format = correctionFormat(spec)
                     formatFeedback = JSON.stringify({
                       role: "system",
-                      content: "Adapter validation feedback: the previous output used an invalid request marker. No client tool ran. Do not copy markers or repeat preceding prose. Continue using the current tool contract and the exact markers in systemReminder if tools are allowed, or respond with ordinary prose.",
+                      content: `Adapter validation feedback: the previous output used an invalid request marker and was rejected in full. No client tool ran. Do not copy markers or repeat preceding prose. Continue using the current tool contract and exact markers in systemReminder. ${SMALL_NEXT_CALL} If tool_choice permits and no call is needed or possible, answer normally without markers.`,
                     })
                     break
                   }
-                  formatFeedback = JSON.stringify({role:"system", content:`Adapter validation feedback: the previous response contained an incomplete tool-call block and was rejected in full before dispatch. No client tool ran from that response. This is the final formatting attempt for this request. Regenerate a complete response from the beginning. When issuing a call, output only the opening marker, a compact JSON array on one line matching the client schema, and the closing marker. ${SMALL_NEXT_CALL} Do not continue the truncated block, replay previous tool results, or claim execution. If no offered tool can express the operation, explain the limitation when tool_choice permits.`})
+                  const issue = parsed.invalid === "the model returned invalid tool call JSON"
+                    ? "invalid JSON"
+                    : parsed.invalid === "the model returned trailing text after the tool call block"
+                      ? "text after the closing marker"
+                      : "an incomplete tool-call block"
+                  formatFeedback = JSON.stringify({role:"system", content:`Adapter validation feedback: the previous response contained ${issue} and was rejected in full before dispatch. No client tool ran from that response. This is the final formatting attempt for this request. Regenerate a complete response from the beginning using the exact markers and schema in systemReminder. ${SMALL_NEXT_CALL} Do not continue malformed text, replay previous tool results, or claim execution. If no offered tool can express the operation, explain the limitation when tool_choice permits.`})
                   break
                 }
                 if (parsed.invalid) {
-                  const exhausted = formatRegenerations && parsed.invalid === "the model returned an incomplete tool call block" ? " (format regeneration budget exhausted)" : ""
+                  const canReturnSafeAutoProse = !initialText && spec.choice === "auto" && !completed.length && !batch.length && parsed.safeContent
+                    && (formatRegenerations >= MAX_FORMAT_REGENERATIONS || correction + 1 >= executeLimit)
+                  if (canReturnSafeAutoProse) {
+                    yield frame({ kind: "text-delta", delta: parsed.safeContent })
+                    turn.outcome = "completed"
+                    yield frame({ type: "task_done", status: "completed" })
+                    return
+                  }
+                  const exhausted = formatRegenerations && retryableCorrectionFormat(parsed.invalid) ? " (format regeneration budget exhausted)" : ""
                   throw new Error(`Invalid ${correction ? "correction " : ""}tool block: ${parsed.invalid}${exhausted}`)
                 }
                 const actionTodo = actionTodoSchema(spec) && parsed.calls.some(call => call.name === "todo_write")
-                if (parsed.calls.length && completed.length || actionTodo && parsed.calls.length !== 1) {
+                if (actionTodo && parsed.calls.length !== 1) {
                   throw new Error("Invalid correction tool block")
                 }
                 const validated = parsed.calls.map(call => ({name:call.name, arguments:JSON.parse(call.arguments)}))
-                completed.push(...validated)
+                if (validated.length && completed.length) {
+                  const unmatched = [...completed]
+                  for (const textCall of validated) {
+                    const index = unmatched.findIndex(nativeCall => nativeCall.name === textCall.name && sameJson(nativeCall.arguments, textCall.arguments))
+                    if (index < 0) throw new Error("Conflicting native and text tool calls")
+                    unmatched.splice(index, 1)
+                  }
+                  if (unmatched.length) throw new Error("Conflicting native and text tool calls")
+                } else completed.push(...validated)
                 const text = initialText ? parsed.text : parsed.content
                 if (text) yield frame({ kind: "text-delta", delta: text })
               }
