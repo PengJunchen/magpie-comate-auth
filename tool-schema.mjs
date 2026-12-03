@@ -11,6 +11,7 @@ export class ToolArgumentError extends Error {
     this.name = "ToolArgumentError"
   }
 }
+export class MissingToolArgumentError extends ToolArgumentError {}
 const fail = (path, message) => { throw new ToolArgumentError(`Tool arguments ${path}: ${message}`) }
 
 // Project vendor arguments to the client's contract. Keep the original
@@ -57,7 +58,7 @@ export function normalizeArguments(value, schema = {}) {
       return input.map((item, index) => visit(item, rule.prefixItems?.[index] ?? rule.items, `${path}[${index}]`, depth + 1))
     }
     if (object(input)) {
-      for (const key of rule.required ?? []) if (!Object.hasOwn(input, key)) fail(path + "." + key, "required field is missing")
+      for (const key of rule.required ?? []) if (!Object.hasOwn(input, key)) throw new MissingToolArgumentError(`Tool arguments ${path}.${key}: required field is missing`)
       return Object.fromEntries(Object.entries(input).map(([key, item]) => {
         const known = rule.properties && Object.hasOwn(rule.properties, key)
         if (!known && rule.additionalProperties === false) fail(path + "." + key, "undeclared field")

@@ -126,11 +126,11 @@ test('a repeated mixed batch fails after one correction without leaking the vali
   assert.deepEqual(f.executions()[1].toolUseResults.map(result=>[result.id,result.success]),[['valid',false],['rejected-native',false]])
 })
 
-test('malformed offered arguments remain a named contract failure after one bounded correction',async()=>{
+test('a persistently missing required read argument remains a named failure after bounded recovery',async()=>{
   const invalid=()=>[call('read',{},'invalid-arguments'),done]
-  const f=await fixture([invalid,invalid])
+  const f=await fixture([invalid,invalid,invalid])
   await failure(await f.request(undefined,{stream:true}),true,/Comate tool.*read.*rejected arguments/)
-  assert.equal(f.executions().length,2)
+  assert.equal(f.executions().length,3)
   assert.equal(f.executions()[1].toolUseResults[0].success,false)
 })
 
@@ -207,7 +207,7 @@ test('a second missing native command requests one final explicit correction wit
       assert.deepEqual(body.tools,[])
       assert.deepEqual(body.contexts,[])
       assert.equal(body.isUserQuery,true)
-      assert.match(JSON.parse(body.query).content,/last shell call was missing its command/)
+      assert.match(JSON.parse(body.query).content,/last call was missing required arguments/)
       assert.deepEqual(body.toolUseResults.map(({id,params,success})=>({id,params,success})),[
         {id:'second-rejected',params:{command:' '},success:false},
       ])
@@ -347,3 +347,26 @@ test('client cancellation aborts the in-flight correction and never starts anoth
   assert.equal((await message(await f.request(undefined,{stream:true}),true)).content,'fresh after cancellation')
   assert.equal(f.executions()[2].isFirstQuery,true)
 })
+
+for(const [name,key] of [['grep','pattern'],['lookup_record','recordId']]) {
+  const schema={type:'function',function:{name,parameters:{type:'object',properties:{[key]:{type:'string'}},required:[key],additionalProperties:false}}}
+  test(name+' assembles both frame families, keyed calls, merges and the terminal suffix',async()=>{
+    const event=(type,input)=>({content:{type,detail:{toolUse:{item:{id:'partial',name,input}}}}})
+    const f=await fixture([()=>[event('TOOL_CALL_START',{}),event('TOOL_CALL_PARAMS_MERGE',{[key]:'wrong'}),event('FUNCTION_CALL_PARAMS_MERGE',{[key]:'fi'}),event('TOOL_CALL_PARAMS_APPEND',{[key]:'xt'}),event('FUNCTION_CALL_END',{[key]:'ure'}),done]])
+    const msg=await message(await f.request(undefined,{tools:[schema],stream:true}),true)
+    assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments),{[key]:'fixture'})
+    assert.equal(f.executions().length,1)
+  })
+  test(name+' recovers repeated missing required arguments using the caller schema',async()=>{
+    const args={[key]:'fixture'}
+    const f=await fixture([()=>[call(name,{},'first'),done],()=>[call(name,{},'next'),done],body=>{
+      assert.equal(body.toolUseResults.length,1)
+      assert.equal(body.toolUseResults[0].id,'next')
+      assert.equal(body.toolUseResults[0].success,false)
+      return toolBlock(body,name,args)
+    }])
+    const msg=await message(await f.request(undefined,{tools:[schema],stream:true}),true)
+    assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments),args)
+    assert.equal(f.executions().length,3)
+  })
+}

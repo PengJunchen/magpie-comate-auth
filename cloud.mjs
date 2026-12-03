@@ -15,7 +15,7 @@ const VERSION = "1.8.0"
 const str = value => typeof value === "string" ? value : ""
 const frame = value => `data: ${JSON.stringify(value)}\n\n`
 const MAX_SESSIONS = 64
-// Normally three executes suffice. When a missing shell command consumes the
+// Normally three executes suffice. When missing required arguments consumes the
 // third execute, a completed but incomplete text block can still be regenerated once.
 const MAX_FORMAT_REGENERATIONS = 1
 const DEFAULT_EXECUTE_LIMIT = 3
@@ -347,9 +347,9 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
     let executeLimit = DEFAULT_EXECUTE_LIMIT
     const diagnostics = {version:1, execute_attempts:1, max_executes:executeLimit, format_regenerations:0, client_max_tokens:requested(chat.max_tokens), client_max_completion_tokens:requested(chat.max_completion_tokens), client_output_limit_forwarded:false, turns:[]}
     try {
-      let format = "", formatRegenerations = 0, preferText = false, lastShellAttempt = false
+      let format = "", formatRegenerations = 0, preferText = false, lastArgumentAttempt = false
       for (let correction = 0; ; correction++) {
-        const phase = correction === 0 ? "initial" : formatRegenerations ? "format_regeneration" : lastShellAttempt ? "shell_command_retry" : "contract_correction"
+        const phase = correction === 0 ? "initial" : formatRegenerations ? "format_regeneration" : lastArgumentAttempt ? "argument_retry" : "contract_correction"
         const turn = {phase, events:0, answer_chars:0, answer_bytes:0, reasoning_chars:0, native_calls:0, rejected_calls:0, pending_native_calls:0, terminal_answer:false, provider_stop:"not_reported", outcome:"stream_open"}
         diagnostics.turns.push(turn)
         const live = new Map(), completed = [], rejected = [], batch = []
@@ -367,17 +367,27 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
             throw Object.assign(new Error(message), { code: COMATE_QUOTA_ERROR })
           }
           if (content.type === "EXCEPTION" || content.type === "TOOL") throw new Error(`Comate cloud stopped: ${content.type}`)
-          if (content.type.startsWith("FUNCTION_CALL_")) {
-            // Comate may still emit native frames with an empty tools list.
-            // Assemble and validate them against the original client contract.
-            for (const tool of detail.toolUse ?? []) {
-              if (!str(tool.id)) throw new Error("Cloud tool call has no id")
-              const call = live.get(tool.id) ?? { id: tool.id, name: str(tool.name), input: {} }
+          const frameType = /^(?:FUNCTION|TOOL)_CALL_(START|PARAMS_APPEND|PARAMS_MERGE|END)$/.exec(content.type)?.[1]
+          if (frameType) {
+            const items = detail.toolUse ?? []
+            if (typeof items !== "object") throw new Error("Invalid Comate tool list")
+            for (const tool of Object.values(items)) {
+              if (!str(tool?.id)) throw new Error("Cloud tool call has no id")
+              const call = live.get(tool.id) ?? { id: tool.id, name: str(tool.name), input: Object.create(null) }
               if (tool.name) call.name = tool.name
-              for (const [key, value] of Object.entries(tool.input ?? {})) call.input[key] = content.type === "FUNCTION_CALL_PARAMS_APPEND" && typeof value === "string" ? (call.input[key] ?? "") + value : value
+              const input = tool.input ?? {}
+              if (typeof input !== "object" || Array.isArray(input)) throw new Error("Expected a Comate tool argument object")
+              // Zulu appends string fragments in both APPEND and END. MERGE
+              // replaces individual fields. A standalone END carries full values.
+              const append = frameType === "PARAMS_APPEND" || frameType === "END"
+              for (const [key, value] of Object.entries(input)) {
+                const previous = call.input[key]
+                if (append && typeof previous === "string" && typeof value === "string") call.input[key] = previous + value
+                else call.input[key] = value
+              }
               live.set(tool.id, call)
               turn.pending_native_calls = live.size
-              if (content.type === "FUNCTION_CALL_END") {
+              if (frameType === "END") {
                 if (batch.some(previous => previous.id === call.id)) throw new Error("Cloud reused a tool call id")
                 batch.push(call)
                 turn.native_calls++
@@ -417,21 +427,21 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
               if (live.size) throw new Error("Comate ended with incomplete tool arguments")
               if (rejected.length) {
                 turn.outcome = "native_contract_rejected"
-                const missingShellCommand = batch.length === 1 && rejected[0].error.missingShellCommand === true
-                lastShellAttempt = correction === 1 && preferText && missingShellCommand
-                if ((correction && !lastShellAttempt) || (!spec.parallel && batch.length > 1)) throw rejected[0].error
+                const missingArgument = batch.length === 1 && rejected[0].error.missingArgument === true
+                lastArgumentAttempt = correction === 1 && preferText && missingArgument
+                if ((correction && !lastArgumentAttempt) || (!spec.parallel && batch.length > 1)) throw rejected[0].error
                 // No native call has reached the client. Reject the entire
                 // pending batch truthfully before asking for a corrected plan.
                 nativeCalls.length = nativeStart
-                preferText = missingShellCommand
+                preferText = missingArgument
                 format = correctionFormat(spec)
-                if (preferText) format += "\nThe native shell call did not include a command. Use the text block to return the exact command for the requested operation, with all required arguments, or explain why the command is unavailable."
-                if (lastShellAttempt) {
+                if (preferText) format += "\nThe previous tool call omitted required arguments. Use the client schema and supply all values needed for the requested operation, or explain what information is missing."
+                if (lastArgumentAttempt) {
                   executeLimit = DEFAULT_EXECUTE_LIMIT + MAX_FORMAT_REGENERATIONS
                   diagnostics.max_executes = executeLimit
                   formatFeedback = JSON.stringify({
                     role: "system",
-                    content: "Adapter validation feedback: the last shell call was missing its command. No client tool ran. Return one complete client tool block using the exact markers and arguments in the current systemReminder. If you cannot determine the command, explain the limitation when tool_choice permits. Wait for real client results.",
+                    content: "Adapter validation feedback: the last call was missing required arguments. No client tool ran. Return one complete client tool block using the exact markers and arguments in the current systemReminder. If you cannot determine the required values, explain the limitation when tool_choice permits. Wait for real client results.",
                   })
                 }
                 const names = clientToolContract(spec).functions.map(tool => tool.name)

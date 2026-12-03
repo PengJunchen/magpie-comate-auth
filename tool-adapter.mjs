@@ -2,7 +2,7 @@
 // compatible shell tool. Never execute it here or widen caller permissions.
 const quote = text => "'" + text.replaceAll("'", "'\\''") + "'"
 
-import { clientArguments, normalizeArguments, ToolArgumentError } from "./tool-schema.mjs"
+import { clientArguments, normalizeArguments, ToolArgumentError, MissingToolArgumentError } from "./tool-schema.mjs"
 import { SHELL_TOOLS, RENAMED_TOOLS, validShellCommand } from "./tool-profiles.mjs"
 import { isSearchCall, searchCall } from "./tool-search.mjs"
 
@@ -66,11 +66,9 @@ export class ToolContractError extends Error {
   constructor(name, cause) {
     super(`Comate tool ${JSON.stringify(name)} rejected arguments: ${cause.message}`)
     this.name = "ToolContractError"
-    this.missingShellCommand = cause instanceof MissingShellCommandError
+    this.missingArgument = cause instanceof MissingToolArgumentError
   }
 }
-
-class MissingShellCommandError extends ToolArgumentError {}
 
 // The cloud tools field alone does not guarantee that a vendor model sees
 // custom client schemas. Render the same contract, plus only existing adapter
@@ -163,7 +161,7 @@ function adaptClientToolCall(call, spec) {
     }
   }
   if (errors.length) {
-    const ErrorType = errors.some(error => error instanceof MissingShellCommandError) ? MissingShellCommandError
+    const ErrorType = errors.some(error => error instanceof MissingToolArgumentError) ? MissingToolArgumentError
       : errors.every(error => error instanceof ToolArgumentError) ? ToolArgumentError : Error
     throw new ErrorType([...new Set(errors.map(error => error.message))].join("; "))
   }
@@ -262,7 +260,7 @@ function commandCall(call, spec) {
   const unknown = Object.keys(call.input).filter(key => !allowed.has(key))
   if (unknown.length) throw new ToolArgumentError("Comate shell call contains unsupported options: " + unknown.join(", "))
   const commands = [call.input.command, call.input.cmd].filter(value => value !== undefined)
-  if (commands.every(value => typeof value === "string" && !value.trim())) throw new MissingShellCommandError("Comate shell call requires a nonempty command")
+  if (commands.every(value => typeof value === "string" && !value.trim())) throw new MissingToolArgumentError("Comate shell call requires a nonempty command")
   if (!commands.every(validShellCommand) || new Set(commands).size > 1) throw new ToolArgumentError("Comate shell call requires a nonempty, unambiguous command")
   const command = commands[0]
   const directories = [call.input.cwd, call.input.workdir, call.input.working_directory, call.input.target_directory].filter(value => value !== undefined)
