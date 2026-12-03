@@ -23,8 +23,8 @@ async function fixture(replies) {
   const hooks=await ComateAuthPlugin({}, {fetchImpl:async(url,init)=>{
     assert.equal(new URL(url).origin,'https://comate.baidu.com')
     const body=JSON.parse(init.body);calls.push({url,body,signal:init.signal})
-    if(url.endsWith('/conversation'))return Response.json({code:0,data:{id:1}})
-    if(url.endsWith('/task'))return Response.json({code:0,data:{taskId:2}})
+    if(url.endsWith('/conversation'))return Response.json({code:0,data:{id:calls.filter(call=>call.url.endsWith('/conversation')).length}})
+    if(url.endsWith('/task'))return Response.json({code:0,data:{taskId:calls.filter(call=>call.url.endsWith('/task')).length}})
     if(url.endsWith('/upload'))return Response.json({code:0,data:{id:3,url:'https://comate.baidu.com/synthetic-image'}})
     const index=calls.filter(call=>call.url.endsWith('/execute')).length-1
     const value=await replies[index]?.(body,init)
@@ -128,9 +128,9 @@ test('a repeated mixed batch fails after one correction without leaking the vali
 
 test('a persistently missing required read argument remains a named failure after bounded recovery',async()=>{
   const invalid=()=>[call('read',{},'invalid-arguments'),done]
-  const f=await fixture([invalid,invalid,invalid])
+  const f=await fixture([invalid,invalid,invalid,invalid])
   await failure(await f.request(undefined,{stream:true}),true,/Comate tool.*read.*rejected arguments/)
-  assert.equal(f.executions().length,3)
+  assert.equal(f.executions().length,4)
   assert.equal(f.executions()[1].toolUseResults[0].success,false)
 })
 
@@ -220,10 +220,11 @@ test('a second missing native command requests one final explicit correction wit
   assert.equal(f.executions().length,3)
 })
 
-test('three missing native commands exhaust recovery before dispatch',async()=>{
-  const f=await fixture(['initial','correction','last'].map(id=>()=>[call('bash',{},id),done]))
+test('four missing native commands exhaust recovery before dispatch',async()=>{
+  const f=await fixture(['initial','correction','last','fresh'].map(id=>()=>[call('bash',{},id),done]))
   await failure(await f.request(undefined,{stream:true}),true,/requires a nonempty command/)
-  assert.equal(f.executions().length,3)
+  assert.equal(f.executions().length,4)
+  assert.equal(f.calls.filter(call=>call.url.endsWith('/task')).length,2)
 })
 
 const incompleteShellCorrection=body=>{
@@ -429,4 +430,56 @@ test('a missing argument in a parallel batch can recover when the next attempt i
   assert.equal(first.tool_calls[0].function.name,'bash')
   assert.deepEqual(JSON.parse(first.tool_calls[0].function.arguments),{command:'printf complete'})
   assert.equal(f.executions().length,3)
+})
+
+for (const stream of [false,true]) test('three missing calls restart with the full client context (stream='+stream+')',async()=>{
+  const args={command:'printf verified'}
+  const f=await fixture([
+    ()=>[call('read',{path:'fixture.txt'},'client-read'),done],
+    ...['empty-1','empty-2','empty-3'].map(id=>()=>[call('bash',{},id),done]),
+    body=>{
+      assert.equal(body.isFirstQuery,true)
+      assert.equal(body.isUserQuery,true)
+      assert.deepEqual(body.tools,[])
+      assert.deepEqual(body.toolUseResults,[])
+      assert.equal(body.contexts[0].imageIds.length,1)
+      assert.match(body.query,/"role":"tool".*actual fixture result/)
+      assert.match(body.query,/"role":"user".*Inspect scratch/)
+      assert.doesNotMatch(body.query,/empty-[123]|client-read|aW1hZ2U=/)
+      return [call('bash',args,'new-task-bash'),done]
+    },
+    body=>{
+      assert.equal(body.taskId,f.executions()[4].taskId)
+      assert.deepEqual(body.toolUseResults.map(entry=>entry.id),['new-task-bash'])
+      return answer('finished')
+    },
+  ])
+  const messages=[{role:'user',content:[{type:'text',text:'Inspect scratch'}, {type:'image_url',image_url:{url:'data:image/png;base64,aW1hZ2U='}}]}]
+  const read=await message(await f.request(messages,{stream}),stream)
+  messages.push(read,{role:'tool',tool_call_id:read.tool_calls[0].id,content:'actual fixture result'})
+  const next=await message(await f.request(messages,{stream,max_completion_tokens:128000}),stream)
+  assert.equal(next.tool_calls.length,1)
+  assert.deepEqual(JSON.parse(next.tool_calls[0].function.arguments),args)
+  const runs=f.executions()
+  assert.equal(runs.length,5)
+  assert.deepEqual(runs.map(body=>body.taskId),[1,1,1,1,2])
+  assert.deepEqual(runs.map(body=>body.conversationId),[1,1,1,1,2])
+  assert.equal(f.calls.filter(entry=>entry.url.endsWith('/task')).length,2)
+  messages.push(next,{role:'tool',tool_call_id:next.tool_calls[0].id,content:'verified'})
+  assert.match((await message(await f.request(messages,{stream}),stream)).content,/finished/)
+})
+
+test('fresh text recovery preserves required tool choice and reuses uploaded attachments',async()=>{
+  const command='printf verified'
+  const f=await fixture([
+    ...['initial','correction','last'].map(id=>()=>[call('bash',{},id),done]),
+    body=>toolBlock(body,'bash',{command}),
+  ])
+  const messages=[{role:'user',content:[{type:'text',text:'Inspect scratch'}, {type:'image_url',image_url:{url:'data:image/png;base64,aW1hZ2U='}}]}]
+  const choice={type:'function',function:{name:'bash'}}
+  const next=await message(await f.request(messages,{stream:true,tool_choice:choice}),true)
+  assert.deepEqual(JSON.parse(next.tool_calls[0].function.arguments),{command})
+  assert.deepEqual(f.executions()[3].contexts,f.executions()[0].contexts)
+  assert.equal(f.calls.filter(entry=>entry.url.endsWith('/upload')).length,1)
+  assert.equal(f.calls.filter(entry=>entry.url.endsWith('/task')).length,2)
 })
