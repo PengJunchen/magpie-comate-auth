@@ -369,12 +369,14 @@ function streamed(chat, response, task, toolSpec, uuid, license) {
   })
 }
 
-function desktopSignIn(discoveryOptions) {
+function desktopSignIn(discoveryOptions, enterpriseInputs) {
   return {
     url: "",
     instructions: "Uses the Comate account already signed in on this computer.",
     method: "auto",
     async callback() {
+      const enterprise = enterpriseInputs && enterpriseSignIn(enterpriseInputs)
+      if (enterprise?.type === "failed") return enterprise
       let state
       try {
         state = discovery.readState(discoveryOptions)
@@ -390,41 +392,27 @@ function desktopSignIn(discoveryOptions) {
         source: "comate",
         accountId: state.username || SITE.name,
         uid: state.username || "",
+        ...(enterprise ? { metadata: enterprise.metadata } : {}),
       }
     },
   }
 }
 
-function licenseSignIn() {
+function enterpriseSignIn(inputs) {
+  try {
+    return { type: "success", metadata: { connection: "enterprise", serviceOrigin: enterpriseOrigin(inputs?.serviceOrigin) } }
+  } catch {
+    return { type: "failed", error: "Enter the enterprise service address as an HTTP(S) origin without a path, credentials, query, or fragment." }
+  }
+}
+
+function enterpriseAddressPrompt() {
   return {
-    type: "api",
-    label: "Comate License",
-    placeholder: "Comate license",
-    prompts: [
-      {
-        type: "select",
-        key: "connection",
-        message: "Comate service address",
-        options: [
-          { label: `Public (default): ${COMATE_PUBLIC_ORIGIN}`, value: "public" },
-          { label: "Enterprise private endpoint", value: "enterprise" },
-        ],
-      },
-      {
-        type: "text",
-        key: "serviceOrigin",
-        message: "Enterprise service address",
-        placeholder: "https://comate.example.com:8443",
-        when: { key: "connection", op: "eq", value: "enterprise" },
-        validate(value) {
-          try {
-            enterpriseOrigin(value)
-          } catch (error) {
-            return error.message
-          }
-        },
-      },
-    ],
+    type: "text",
+    key: "serviceOrigin",
+    message: "Enterprise service address",
+    placeholder: "https://comate.example.com:8443",
+    validate: value => enterpriseSignIn({ serviceOrigin: value }).error,
   }
 }
 
@@ -436,7 +424,25 @@ function makePlugin(options = {}) {
       provider: SITE.id,
       methods: [
         { type: "oauth", label: "Comate account (this computer)", authorize: async () => desktopSignIn(discoveryOptions) },
-        licenseSignIn(),
+        {
+          type: "api",
+          label: `Comate License — Public (${COMATE_PUBLIC_ORIGIN})`,
+          placeholder: "Comate license",
+          authorize: async () => ({ type: "success", metadata: { connection: "public" } }),
+        },
+        {
+          type: "api",
+          label: "Comate License — Enterprise",
+          placeholder: "Enterprise Comate license",
+          prompts: [enterpriseAddressPrompt()],
+          authorize: async inputs => enterpriseSignIn(inputs),
+        },
+        {
+          type: "oauth",
+          label: "Comate account (this computer) — Enterprise",
+          prompts: [enterpriseAddressPrompt()],
+          authorize: async inputs => desktopSignIn(discoveryOptions, inputs ?? {}),
+        },
       ],
     },
   })

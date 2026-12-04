@@ -1,6 +1,6 @@
 # Magpie Comate Auth — independent plugin
 
-当前工作树的本地候选版本为 `0.5.28`。公开下载请使用 GitHub Releases 中的正式版本。通过 HTTPS 直接请求 Comate 云端，复用这台电脑的 Comate 登录态。
+当前工作树的本地候选版本为 `0.5.29`。公开下载请使用 GitHub Releases 中的正式版本。通过 HTTPS 直接请求 Comate 云端，复用这台电脑的 Comate 登录态。
 不调用 Comate 本地服务的会话、工具执行或取消接口；云端不可用时直接报错。
 本插件独立维护，通过 Magpie 的非官方插件发现机制分发，未获官方市场审核批准。
 仓库是公开的非 fork 项目，并带有 `magpie-plugin` GitHub topic。无需 npm 发布。
@@ -12,16 +12,14 @@
 
 ### 方式一：直接安装公开插件（推荐）
 
-在 Magpie → **插件 → 非官方** 中搜索 `magpie-comate-auth`，选择 `PengJunchen/magpie-comate-auth` 并安装。
-GitHub 索引及 Magpie 的十分钟缓存可能延迟显示；找不到时可以在终端运行：
+从 [GitHub Releases](https://github.com/PengJunchen/magpie-comate-auth/releases) 选择版本，再用 Magpie 安装该标签。以下以 `v0.5.28` 为例：
 
 ```sh
-magpie plugin add github:PengJunchen/magpie-comate-auth
+magpie plugin add 'github:PengJunchen/magpie-comate-auth#v0.5.28'
 magpie plugin login comate 1
 ```
 
-这种方式由 Magpie 下载、管理文件，不需要自己选择存放目录。
-已安装后，可在 Magpie 插件页面对本插件执行更新。
+这种方式由 Magpie 下载、管理文件。升级到另一个 Release 时指定其标签，并在安装后确认当前启用的版本。
 
 ### 方式二：下载构建产物，用本地文件夹安装
 
@@ -100,11 +98,14 @@ magpie plugin list
 magpie plugin use github:PengJunchen/magpie-comate-auth comate
 ```
 
-在 Magpie 的 **Providers → Comate → Sign in → Comate License** 中选择服务地址。
-**Public (default)** 显示默认地址 `https://comate.baidu.com`。选择
-**Enterprise private endpoint** 时填写企业服务的 HTTP(S) 地址，例如
-`https://comate.example.com:8443`，随后输入一次该部署的 License。
-切换线路时重新登录 Comate 并选择对应地址，账号会保存此次选择。
+从 `0.5.29` 开始，Magpie 的 **Providers → Comate → Sign in** 首屏列出两种企业登录方式：
+
+- **Comate License — Enterprise**。填写企业服务的 HTTP(S) 地址，再输入该部署的 License。终端可运行 `magpie plugin login comate 3`。
+- **Comate account (this computer) — Enterprise**。填写企业服务地址，导入这台电脑已登录的 Comate 账号。终端可运行 `magpie plugin login comate 4`。
+
+地址填写协议、主机和可选端口，例如 `https://comate.example.com:8443`。账号会保存此次选择。通过 License 登录公共服务时，选择 **Comate License — Public**，地址为 `https://comate.baidu.com`。已经登录的账号可以用企业方式新增一条登录，再选择企业账号及其模型。
+
+`0.5.28` 的企业入口在 **Comate License → Enterprise private endpoint**。从 GitHub 安装时可用 `github:PengJunchen/magpie-comate-auth#<release-tag>` 指定版本。省略标签可能安装默认分支的旧版本。
 
 宿主会保存凭据。插件只读 Comate 设置，macOS 默认位置为
 `~/Library/Application Support/Comate/User/settings.json`，可用绝对路径 `COMATE_SETTINGS_PATH` 覆盖。
@@ -112,7 +113,7 @@ Windows/Linux 的路径有单元测试，但尚未完成本版本原机验收。
 
 默认将模型目录、对话、工具定义、图片和客户端工具结果发送到 `https://comate.baidu.com`。
 管理员也可以通过 `privateOrigin` 为桌面自动登录和旧账户指定默认入口。
-使用 License 登录界面明确选择的地址优先。模型目录和推理都会使用该账号的入口。
+登录时为账号明确选择的地址优先。模型目录和推理都会使用该账号的入口。
 连接失败时直接返回错误。
 
 ```sh

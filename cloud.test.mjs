@@ -52,15 +52,21 @@ test('a configured enterprise origin is not retried on the public service', asyn
   assert.equal(new URL(x.calls[0].url).origin, 'https://enterprise.example')
 })
 
-test('License setup exposes the public address and asks for the key only through Magpie', async () => {
+test('License setup exposes separate public and enterprise choices and saves the explicit route', async () => {
   const hooks = await ComateAuthPlugin()
-  const method = hooks.auth.methods.find(method => method.type === 'api')
-  assert.equal(method.authorize, undefined)
-  assert.deepEqual(method.prompts.map(prompt => prompt.key), ['connection', 'serviceOrigin'])
-  assert.match(method.prompts[0].options[0].label, /https:\/\/comate\.baidu\.com/)
-  assert.deepEqual(method.prompts[1].when, {key:'connection', op:'eq', value:'enterprise'})
-  assert.equal(method.prompts[1].validate('https://enterprise.example:8443'), undefined)
-  assert.match(method.prompts[1].validate('https://enterprise.example/path'), /HTTP/)
+  const [publicMethod, enterpriseMethod] = hooks.auth.methods.filter(method => method.type === 'api')
+  assert.match(publicMethod.label, /https:\/\/comate\.baidu\.com/)
+  assert.deepEqual(await publicMethod.authorize(), { type:'success', metadata:{connection:'public'} })
+  assert.match(enterpriseMethod.label, /Enterprise/)
+  const [address] = enterpriseMethod.prompts
+  assert.equal(address.key, 'serviceOrigin')
+  assert.equal(address.when, undefined)
+  assert.equal(address.validate('https://enterprise.example:8443'), undefined)
+  assert.match(address.validate('https://enterprise.example/path'), /HTTP/)
+  assert.equal((await enterpriseMethod.authorize({})).type, 'failed')
+  assert.deepEqual(await enterpriseMethod.authorize({serviceOrigin:'https://enterprise.example:8443/'}), {
+    type:'success', metadata:{connection:'enterprise',serviceOrigin:'https://enterprise.example:8443'},
+  })
 })
 
 test('License routes keep same-key catalogs and conversations separate by endpoint', async () => {

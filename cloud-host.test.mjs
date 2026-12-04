@@ -8,6 +8,73 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {MagpieHost,findBun,findMagpieHost} from './host-process.mjs'
 const bun=findBun(),hostPath=findMagpieHost()
+
+test('production Magpie offers direct enterprise sign-in and routes both enterprise account types to the saved origin', {
+  skip:!bun||!hostPath?'Set MAGPIE_HOST and MAGPIE_BUN':false,
+  timeout:30_000,
+},async t=>{
+  const temp=mkdtempSync(join(tmpdir(),'comate-enterprise-host-'))
+  t.after(()=>rmSync(temp,{recursive:true,force:true}))
+  const paths=[]
+  const server=createServer((req,res)=>{
+    paths.push(req.url.split('/').at(-1))
+    req.resume()
+    res.setHeader('content-type','application/json')
+    if(req.url.endsWith('/available'))return res.end(JSON.stringify({code:0,data:[{modelId:'enterprise-fixture',displayName:'Enterprise Fixture'}]}))
+    if(req.url.endsWith('/conversation'))return res.end(JSON.stringify({code:0,data:{id:1}}))
+    if(req.url.endsWith('/task'))return res.end(JSON.stringify({code:0,data:{taskId:2}}))
+    assert.ok(req.url.endsWith('/execute'))
+    res.setHeader('content-type','text/event-stream')
+    res.end('data: '+JSON.stringify({content:{type:'ANSWER',detail:{delta:'Enterprise route verified',end:true}}})+'\n\n')
+  })
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>{server.closeAllConnections();server.close()})
+  const origin='http://127.0.0.1:'+server.address().port
+  const entry=join(temp,'entry.mjs'),settings=join(temp,'settings.json'),authPath=join(temp,'auth.json')
+  writeFileSync(settings,JSON.stringify({'baidu.comate.license':'fixture-desktop-license'}))
+  writeFileSync(entry,`import {ComateAuthPlugin as plugin} from ${JSON.stringify(new URL('./index.mjs',import.meta.url).href)};
+export const ComateAuthPlugin=input=>plugin(input,{
+  discoveryOptions:{settingsPath:${JSON.stringify(settings)}},
+  fetchImpl:(url, init)=>{if(new URL(url).origin!==${JSON.stringify(origin)})throw new Error('Unexpected test origin');return fetch(url,init)}
+});`)
+  const host=new MagpieHost({bun,host:hostPath,cwd:temp})
+  t.after(()=>host.close())
+  await host.call('init',{authPath,directory:temp,config:{},plugins:[{spec:'comate-enterprise-test',target:entry}]})
+  const p=(await host.call('providers')).find(item=>item.id==='comate')
+  const license=p.methods.findIndex(method=>method.type==='api'&&/Enterprise/.test(method.label))
+  const desktop=p.methods.findIndex(method=>method.type==='oauth'&&/Enterprise/.test(method.label))
+  assert.notEqual(license,-1)
+  assert.notEqual(desktop,-1)
+  for(const method of [license,desktop]){
+    const {prompt}=await host.call('prompt',{provider:'comate',method,inputs:{}})
+    assert.equal(prompt.key,'serviceOrigin')
+    assert.equal(prompt.type,'text')
+    const invalid=await host.call('validate',{provider:'comate',method,key:'serviceOrigin',value:origin+'/v1'})
+    assert.ok(invalid.error)
+  }
+  const denied=await host.call('apiKey',{provider:'comate',method:license,inputs:{},key:'fixture-manual-license'})
+  assert.equal(denied.ok,false)
+  assert.deepEqual(paths,[])
+  const inputs={serviceOrigin:origin+'/'}
+  const manual=await host.call('apiKey',{provider:'comate',method:license,inputs,key:'fixture-manual-license'})
+  assert.equal(manual.ok,true)
+  const fromDesktop=await host.call('authorize',{provider:'comate',method:desktop,inputs})
+  assert.equal(fromDesktop.ok,true)
+  const imported=await host.call('callback',{session:fromDesktop.session})
+  assert.equal(imported.ok,true)
+  for(const {account} of [manual,imported]){
+    const loaded=await host.call('load',{provider:'comate',account})
+    assert.equal(loaded.baseURL,origin+'/v1')
+    const model='enterprise-fixture'
+    const response=await host.fetch({provider:'comate',account,model,npm:'@ai-sdk/openai-compatible',url:origin+'/v1/chat/completions',method:'POST',headers:{'content-type':'application/json'},body:Buffer.from(JSON.stringify({model,messages:[{role:'user',content:'Verify this synthetic route'}]})).toString('base64')})
+    assert.equal(response.status,200)
+    assert.equal(JSON.parse(response.body).choices[0].message.content,'Enterprise route verified')
+  }
+  assert.ok(paths.includes('available'))
+  assert.equal(paths.filter(path=>path==='execute').length,2)
+})
+
 for(const stream of [false,true])test(`filtered list_dir executes in the client and preserves native results through production Magpie host (stream=${stream})`,{skip:!bun||!hostPath?'Set MAGPIE_HOST and MAGPIE_BUN':false,timeout:30000},async t=>{
  const temp=mkdtempSync(join(tmpdir(),'comate-cloud-host-'));t.after(()=>rmSync(temp,{recursive:true,force:true}))
  const scratch=join(temp,'scratch');mkdirSync(join(scratch,'node_modules'),{recursive:true});writeFileSync(join(scratch,'keep.txt'),'fixture');writeFileSync(join(scratch,'node_modules','hidden.txt'),'fixture')
