@@ -1,6 +1,5 @@
 import { randomUUID as nodeRandomUUID } from "node:crypto"
-import * as discovery from "./discovery.mjs"
-import { cloudHooks, COMATE_PUBLIC_ORIGIN, enterpriseOrigin } from "./cloud.mjs"
+import { cloudHooks, enterpriseOrigin } from "./cloud.mjs"
 import {
   buildQuery,
   COMATE_QUOTA_ERROR,
@@ -369,35 +368,6 @@ function streamed(chat, response, task, toolSpec, uuid, license) {
   })
 }
 
-function desktopSignIn(discoveryOptions, enterpriseInputs) {
-  return {
-    url: "",
-    instructions: "Uses the Comate account already signed in on this computer.",
-    method: "auto",
-    async callback() {
-      const enterprise = enterpriseInputs && enterpriseSignIn(enterpriseInputs)
-      if (enterprise?.type === "failed") return enterprise
-      let state
-      try {
-        state = discovery.readState(discoveryOptions)
-      } catch (error) {
-        return { type: "failed", error: error.message }
-      }
-      if (!state) return { type: "failed", error: "Comate isn't signed in on this computer." }
-      return {
-        type: "success",
-        refresh: "",
-        access: state.license,
-        expires: 0,
-        source: "comate",
-        accountId: state.username || SITE.name,
-        uid: state.username || "",
-        ...(enterprise ? { metadata: enterprise.metadata } : {}),
-      }
-    },
-  }
-}
-
 function enterpriseSignIn(inputs) {
   try {
     return { type: "success", metadata: { connection: "enterprise", serviceOrigin: enterpriseOrigin(inputs?.serviceOrigin) } }
@@ -416,32 +386,24 @@ function enterpriseAddressPrompt() {
   }
 }
 
-function makePlugin(options = {}) {
-  const discoveryOptions = { ...(options.discoveryOptions ?? options), port: 8741 }
+function makePlugin() {
   return async () => ({
     provider: { id: SITE.id },
     auth: {
       provider: SITE.id,
       methods: [
-        { type: "oauth", label: "Comate account (this computer)", authorize: async () => desktopSignIn(discoveryOptions) },
         {
           type: "api",
-          label: `Comate License — Public (${COMATE_PUBLIC_ORIGIN})`,
+          label: "Comate 登录",
           placeholder: "Comate license",
           authorize: async () => ({ type: "success", metadata: { connection: "public" } }),
         },
         {
           type: "api",
-          label: "Comate License — Enterprise",
+          label: "Comate Enterprise",
           placeholder: "Enterprise Comate license",
           prompts: [enterpriseAddressPrompt()],
           authorize: async inputs => enterpriseSignIn(inputs),
-        },
-        {
-          type: "oauth",
-          label: "Comate account (this computer) — Enterprise",
-          prompts: [enterpriseAddressPrompt()],
-          authorize: async inputs => desktopSignIn(discoveryOptions, inputs ?? {}),
         },
       ],
     },
@@ -449,7 +411,7 @@ function makePlugin(options = {}) {
 }
 
 export async function ComateAuthPlugin(input = {}, options = {}) {
-  return cloudHooks(await makePlugin(options)(input), options, { modelOf, isTextOnly, hasTextContent, streamed, finished, bodyText })
+  return cloudHooks(await makePlugin()(input), options, { modelOf, isTextOnly, hasTextContent, streamed, finished, bodyText })
 }
 
 // Magpie loads every function export as a plugin entry; keep all helpers on

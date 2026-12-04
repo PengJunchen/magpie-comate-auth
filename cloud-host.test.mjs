@@ -9,14 +9,14 @@ import {join} from 'node:path'
 import {MagpieHost,findBun,findMagpieHost} from './host-process.mjs'
 const bun=findBun(),hostPath=findMagpieHost()
 
-test('production Magpie offers direct enterprise sign-in and routes both enterprise account types to the saved origin', {
+test('production Magpie offers exactly two License choices and saves an editable enterprise address', {
   skip:!bun||!hostPath?'Set MAGPIE_HOST and MAGPIE_BUN':false,
   timeout:30_000,
 },async t=>{
   const temp=mkdtempSync(join(tmpdir(),'comate-enterprise-host-'))
   t.after(()=>rmSync(temp,{recursive:true,force:true}))
   const paths=[]
-  const server=createServer((req,res)=>{
+  const handle=(req,res)=>{
     paths.push(req.url.split('/').at(-1))
     req.resume()
     res.setHeader('content-type','application/json')
@@ -26,44 +26,46 @@ test('production Magpie offers direct enterprise sign-in and routes both enterpr
     assert.ok(req.url.endsWith('/execute'))
     res.setHeader('content-type','text/event-stream')
     res.end('data: '+JSON.stringify({content:{type:'ANSWER',detail:{delta:'Enterprise route verified',end:true}}})+'\n\n')
-  })
-  server.listen(0,'127.0.0.1')
-  await once(server,'listening')
-  t.after(()=>{server.closeAllConnections();server.close()})
-  const origin='http://127.0.0.1:'+server.address().port
-  const entry=join(temp,'entry.mjs'),settings=join(temp,'settings.json'),authPath=join(temp,'auth.json')
-  writeFileSync(settings,JSON.stringify({'baidu.comate.license':'fixture-desktop-license'}))
+  }
+  const origins=[]
+  for(let i=0;i<2;i++){
+    const server=createServer(handle)
+    server.listen(0,'127.0.0.1')
+    await once(server,'listening')
+    t.after(()=>{server.closeAllConnections();server.close()})
+    origins.push('http://127.0.0.1:'+server.address().port)
+  }
+  const entry=join(temp,'entry.mjs'),authPath=join(temp,'auth.json')
   writeFileSync(entry,`import {ComateAuthPlugin as plugin} from ${JSON.stringify(new URL('./index.mjs',import.meta.url).href)};
 export const ComateAuthPlugin=input=>plugin(input,{
-  discoveryOptions:{settingsPath:${JSON.stringify(settings)}},
-  fetchImpl:(url, init)=>{if(new URL(url).origin!==${JSON.stringify(origin)})throw new Error('Unexpected test origin');return fetch(url,init)}
+  fetchImpl:(url, init)=>{if(!${JSON.stringify(origins)}.includes(new URL(url).origin))throw new Error('Unexpected test origin');return fetch(url,init)}
 });`)
   const host=new MagpieHost({bun,host:hostPath,cwd:temp})
   t.after(()=>host.close())
   await host.call('init',{authPath,directory:temp,config:{},plugins:[{spec:'comate-enterprise-test',target:entry}]})
   const p=(await host.call('providers')).find(item=>item.id==='comate')
-  const license=p.methods.findIndex(method=>method.type==='api'&&/Enterprise/.test(method.label))
-  const desktop=p.methods.findIndex(method=>method.type==='oauth'&&/Enterprise/.test(method.label))
-  assert.notEqual(license,-1)
-  assert.notEqual(desktop,-1)
-  for(const method of [license,desktop]){
-    const {prompt}=await host.call('prompt',{provider:'comate',method,inputs:{}})
-    assert.equal(prompt.key,'serviceOrigin')
-    assert.equal(prompt.type,'text')
-    const invalid=await host.call('validate',{provider:'comate',method,key:'serviceOrigin',value:origin+'/v1'})
-    assert.ok(invalid.error)
-  }
-  const denied=await host.call('apiKey',{provider:'comate',method:license,inputs:{},key:'fixture-manual-license'})
+  assert.deepEqual(p.methods.map(({type,label})=>({type,label})),[
+    {type:'api',label:'Comate 登录'},
+    {type:'api',label:'Comate Enterprise'},
+  ])
+  const provider='comate',method=1,key='fixture-manual-license'
+  assert.equal((await host.call('prompt',{provider,method:0,inputs:{}})).prompt,null)
+  const {prompt}=await host.call('prompt',{provider,method,inputs:{}})
+  assert.equal(prompt.key,'serviceOrigin')
+  assert.equal(prompt.type,'text')
+  const invalid=await host.call('validate',{provider,method,key:'serviceOrigin',value:origins[0]+'/v1'})
+  assert.ok(invalid.error)
+  const denied=await host.call('apiKey',{provider,method,inputs:{},key})
   assert.equal(denied.ok,false)
   assert.deepEqual(paths,[])
-  const inputs={serviceOrigin:origin+'/'}
-  const manual=await host.call('apiKey',{provider:'comate',method:license,inputs,key:'fixture-manual-license'})
-  assert.equal(manual.ok,true)
-  const fromDesktop=await host.call('authorize',{provider:'comate',method:desktop,inputs})
-  assert.equal(fromDesktop.ok,true)
-  const imported=await host.call('callback',{session:fromDesktop.session})
-  assert.equal(imported.ok,true)
-  for(const {account} of [manual,imported]){
+  let account
+  for(const origin of origins){
+    const inputs={serviceOrigin:origin+'/'}
+    assert.equal((await host.call('prompt',{provider,method,inputs})).prompt,null)
+    const saved=await host.call('apiKey',{provider,method,inputs,key,account})
+    assert.equal(saved.ok,true)
+    if(account)assert.equal(saved.account,account)
+    account=saved.account
     const loaded=await host.call('load',{provider:'comate',account})
     assert.equal(loaded.baseURL,origin+'/v1')
     const model='enterprise-fixture'
@@ -95,14 +97,16 @@ for(const stream of [false,true])test(`filtered list_dir executes in the client 
    {content:{type:'FUNCTION_CALL_END',detail:{toolUse:[{id:'a',name:'list_dir',input:{}}]}}},done]
   res.setHeader('content-type','text/event-stream');res.end(events.map(x=>'data: '+JSON.stringify(x)+'\n\n').join(''))
  });server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>{server.closeAllConnections();server.close()})
- const entry=join(temp,'entry.mjs'),settings=join(temp,'settings.json');writeFileSync(settings,JSON.stringify({'baidu.comate.license':'fake-host-license'}))
+ const entry=join(temp,'entry.mjs'),settings=join(temp,'settings.json'),authPath=join(temp,'auth.json');writeFileSync(settings,JSON.stringify({'baidu.comate.license':'fake-host-license'}))
  writeFileSync(entry,`import {ComateAuthPlugin as plugin} from ${JSON.stringify(new URL('./index.mjs',import.meta.url).href)};export const ComateAuthPlugin=(input)=>plugin(input,{fetchImpl:globalThis.fetch,cloudOrigin:'http://127.0.0.1:${server.address().port}',discoveryOptions:{settingsPath:${JSON.stringify(settings)}}});`)
+ writeFileSync(authPath,JSON.stringify({comate:{type:'oauth',source:'comate',access:'previous-fixture-license',refresh:'',expires:0}}))
  const host=new MagpieHost({bun,host:hostPath,cwd:temp});t.after(()=>host.close())
- await host.call('init',{authPath:join(temp,'auth.json'),directory:temp,config:{},plugins:[{spec:'cloud-test',target:entry}]})
- const p=(await host.call('providers')).find(x=>x.id==='comate');const a=await host.call('authorize',{provider:'comate',method:p.methods.findIndex(x=>x.type==='oauth'),inputs:{}});const signed=await host.call('callback',{session:a.session});assert.equal(signed.ok,true)
- const models=(await host.call('providers')).find(x=>x.id==='comate').models;assert.ok(models.some(x=>x.id==='cloud-live'));await host.call('load',{provider:'comate',account:signed.account})
+ await host.call('init',{authPath,directory:temp,config:{},plugins:[{spec:'cloud-test',target:entry}]})
+ const p=(await host.call('providers')).find(x=>x.id==='comate');assert.equal(p.signedIn,true)
+ const account=p.accounts[0].key
+ assert.ok(p.models.some(x=>x.id==='cloud-live'));await host.call('load',{provider:'comate',account})
  const messages=[{role:'user',content:'List scratch ignoring node_modules'}],tools=[{type:'function',function:{name:'bash',parameters:{type:'object',properties:{command:{type:'string'},description:{type:'string'}},required:['command','description'],additionalProperties:false}}}]
- async function request(stream=false){const r=await host.fetch({provider:'comate',account:signed.account,model:'cloud-live',npm:'@ai-sdk/openai-compatible',url:'https://comate.baidu.com/v1/chat/completions',method:'POST',headers:{'content-type':'application/json'},body:Buffer.from(JSON.stringify({model:'cloud-live',messages,tools,stream})).toString('base64'),session:'cloud-host-session'});assert.equal(r.status,200,r.body.toString());return r.body.toString()}
+ async function request(stream=false){const r=await host.fetch({provider:'comate',account,model:'cloud-live',npm:'@ai-sdk/openai-compatible',url:'https://comate.baidu.com/v1/chat/completions',method:'POST',headers:{'content-type':'application/json'},body:Buffer.from(JSON.stringify({model:'cloud-live',messages,tools,stream})).toString('base64'),session:'cloud-host-session'});assert.equal(r.status,200,r.body.toString());return r.body.toString()}
  const raw=await request(stream);let first
  if(!stream)first=JSON.parse(raw).choices[0].message
  else {const parts=raw.split('\n').filter(line=>line.startsWith('data: {')).map(line=>JSON.parse(line.slice(6))).flatMap(event=>event.choices?.[0]?.delta?.tool_calls??[]);first={role:'assistant',tool_calls:[{...parts[0],function:{...parts[0].function,arguments:parts.map(part=>part.function.arguments??'').join('')}}]}}

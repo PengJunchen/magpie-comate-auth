@@ -55,9 +55,9 @@ test('a configured enterprise origin is not retried on the public service', asyn
 test('License setup exposes separate public and enterprise choices and saves the explicit route', async () => {
   const hooks = await ComateAuthPlugin()
   const [publicMethod, enterpriseMethod] = hooks.auth.methods.filter(method => method.type === 'api')
-  assert.match(publicMethod.label, /https:\/\/comate\.baidu\.com/)
+  assert.equal(publicMethod.label, 'Comate 登录')
   assert.deepEqual(await publicMethod.authorize(), { type:'success', metadata:{connection:'public'} })
-  assert.match(enterpriseMethod.label, /Enterprise/)
+  assert.equal(enterpriseMethod.label, 'Comate Enterprise')
   const [address] = enterpriseMethod.prompts
   assert.equal(address.key, 'serviceOrigin')
   assert.equal(address.when, undefined)
