@@ -554,6 +554,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
     const diagnostics = {version:1, execute_attempts:1, max_executes:executeLimit, format_regenerations:0, client_max_tokens:requested(chat.max_tokens), client_max_completion_tokens:requested(chat.max_completion_tokens), client_output_limit_forwarded:false, turns:[]}
     try {
       let format = "", formatRegenerations = 0, preferText = false, lastArgumentAttempt = false, terminalJson = false, missingBlockRecovery = false, restarted = false
+      let missingArgumentBatches = 0, emittedAnswerText = false
       for (let correction = 0; ; correction++) {
         const phase = correction === 0 ? "initial" : restarted ? "fresh_task_recovery" : terminalJson ? "terminal_json_recovery" : formatRegenerations ? "format_regeneration" : lastArgumentAttempt ? "argument_retry" : "contract_correction"
         const turn = {phase, events:0, answer_chars:0, answer_bytes:0, reasoning_chars:0, native_calls:0, rejected_calls:0, pending_native_calls:0, native_input_fields:0, native_command_frames:0, missing_argument_calls:0, terminal_answer:false, provider_stop:"not_reported", outcome:"stream_open"}
@@ -626,7 +627,10 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 correctionText += detail.delta
                 if (correctionText.length > MAX_TOOL_TEXT_CHARS) throw new Error("Correction text is too large")
               } else {
-                for (const part of initialText.push(detail.delta)) yield frame({ kind: "text-delta", delta: part.text })
+                for (const part of initialText.push(detail.delta)) {
+                  emittedAnswerText = true
+                  yield frame({ kind: "text-delta", delta: part.text })
+                }
               }
             }
             if (detail.end === true) {
@@ -636,17 +640,25 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 turn.outcome = "native_contract_rejected"
                 const missingArgument = rejected.every(({error}) => error.missingArgument === true)
                 if (!spec.parallel && batch.length > 1) throw rejected[0].error
-                nextTerminalJson = lastArgumentAttempt && missingArgument && correction + 1 < executeLimit
+                if (missingArgument) missingArgumentBatches++
+                // A format regeneration can fall back to native calls with missing
+                // arguments. Count those failures across the request, not only adjacent turns.
+                nextTerminalJson = !missingBlockRecovery && correction === DEFAULT_EXECUTE_LIMIT - 1
+                  && missingArgument && missingArgumentBatches >= 2
                 // A correction can turn a different contract error into a missing-argument
                 // error. Base this retry on the calls just rejected, even after a mixed batch.
                 lastArgumentAttempt = !missingBlockRecovery && correction === 1 && missingArgument
                 if (correction && !lastArgumentAttempt && !nextTerminalJson) throw rejected[0].error
+                if (lastArgumentAttempt || nextTerminalJson) {
+                  executeLimit = DEFAULT_EXECUTE_LIMIT + MAX_FORMAT_REGENERATIONS
+                  diagnostics.max_executes = executeLimit
+                }
                 // No native call has reached the client. Reject the entire
                 // pending batch truthfully before asking for a corrected plan.
                 nativeCalls.length = nativeStart
                 preferText = missingArgument
                 format = correctionFormat(spec, nextTerminalJson)
-                if (nextTerminalJson && restartCorrection && !restarted && diagnostics.turns.every(turn => turn.answer_chars === 0)) {
+                if (nextTerminalJson && restartCorrection && !restarted && !emittedAnswerText) {
                   // The old task still emits incomplete native calls with tools disabled.
                   // Leave those undispatched calls behind and use the remaining execute
                   // for a text correction with the client transcript in a fresh task.
@@ -658,8 +670,6 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                   ? "\nThe previous tool call omitted required arguments. Use the client schema and supply all values needed for the requested operation."
                   : "\nThe previous tool call omitted required arguments. Use the client schema and supply all values needed for the requested operation, or explain what information is missing."
                 if (lastArgumentAttempt) {
-                  executeLimit = DEFAULT_EXECUTE_LIMIT + MAX_FORMAT_REGENERATIONS
-                  diagnostics.max_executes = executeLimit
                   formatFeedback = JSON.stringify({
                     role: "system",
                     content: "Adapter validation feedback: the last call was missing required arguments. No client tool ran. Return one complete client tool block using the exact markers and arguments in the current systemReminder. If you cannot determine the required values, explain the limitation when tool_choice permits. Wait for real client results.",

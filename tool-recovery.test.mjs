@@ -269,6 +269,52 @@ for (const stream of [false,true]) test(`repeated native command omissions resta
   assert.equal(f.executions()[5].taskId,fresh.taskId)
 })
 
+const rejectedClosingMarker = () => answer('Rejected draft <|/MAGPIE_TOOL_CALLS:old-request|>')
+
+for (const stream of [false,true]) test(`a format retry that returns missing native arguments can still start a fresh final attempt (stream=${stream})`,async()=>{
+  const args={command:'printf mixed_recovery_fixture'}
+  const f=await fixture([
+    ()=>[call('bash',{current_parameter_status:'description'},'first-missing'),done],
+    rejectedClosingMarker,
+    ()=>[call('bash',{current_parameter_status:'description'},'last-missing'),done],
+    body=>{
+      assert.equal(body.isFirstQuery,true)
+      assert.deepEqual(body.tools,[])
+      assert.deepEqual(body.toolUseResults,[])
+      assert.match(body.query,/Inspect scratch/)
+      assert.doesNotMatch(body.query,/Rejected draft|old-request|first-missing|last-missing/)
+      return toolBlock(body,'bash',args)
+    },
+  ])
+  const result=await message(await f.request(undefined,{stream}),stream)
+  assert.equal(result.tool_calls.length,1)
+  assert.deepEqual(JSON.parse(result.tool_calls[0].function.arguments),args)
+  assert.doesNotMatch(result.content??'',/Rejected draft|old-request/)
+  const [initial,correction,regeneration,fresh]=f.executions()
+  assert.equal(f.executions().length,4)
+  assert.equal(correction.taskId,initial.taskId)
+  assert.equal(regeneration.taskId,initial.taskId)
+  assert.deepEqual(regeneration.toolUseResults,[])
+  assert.notEqual(fresh.taskId,initial.taskId)
+})
+
+test('visible assistant text keeps the last mixed-recovery attempt on the original task',async()=>{
+  const visible={content:{type:'ANSWER',detail:{delta:'Checking the fixture.'}}}
+  const f=await fixture([
+    ()=>[visible,call('bash',{},'first-missing'),done],
+    rejectedClosingMarker,
+    ()=>[call('bash',{},'last-missing'),done],
+    body=>toolBlock(body,'bash',{command:'printf visible_fixture'}),
+  ])
+  const result=await message(await f.request(undefined,{stream:true}),true)
+  assert.equal(result.content,'Checking the fixture.')
+  assert.equal(result.tool_calls.length,1)
+  const executions=f.executions()
+  assert.equal(executions.length,4)
+  assert.ok(executions.every(body=>body.taskId===executions[0].taskId))
+  assert.deepEqual(executions[3].toolUseResults.map(result=>result.id),['last-missing'])
+})
+
 for (const stream of [false,true]) test(`correction can recover a missing command after two other native validation errors (stream=${stream})`,async()=>{
   const args={command:'printf recovery_fixture'}
   const f=await fixture([
