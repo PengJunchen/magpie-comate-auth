@@ -371,3 +371,83 @@ test("a null upload ID cannot be accepted as image zero", async () => {
   assert.equal(response.status, 502)
   assert.equal(executes, 0)
 })
+
+function largeHistory() {
+  const data = Buffer.alloc(600 * 1024, 1).toString("base64")
+  const screenshots = Array.from({ length: 18 }, () => ({ type: "input_image", image_url: "data:image/webp;base64," + data }))
+  return [
+    user("initial fixture"),
+    { role: "assistant", tool_calls: [{ id: "old", type: "function", function: { name: "echo", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "old", content: ["fixture result", ...screenshots] },
+    user("final fixture"),
+  ]
+}
+
+test("a large replay stages ordered images without repeating user input, results or uploads", async () => {
+  const f = await fixture(body => body.isFirstQuery
+    ? [{ content: { type: "ANSWER", detail: { delta: "A", reasoningDelta: "hidden fixture" } } }, ...answer("CK")]
+    : answer("visible fixture"))
+  const input = largeHistory()
+  const stream = await (await f.request(input, { stream: true })).text()
+  assert.match(stream, /visible fixture/)
+  assert.doesNotMatch(stream, /ACK|hidden fixture|"error"/)
+  await message(await f.request([...input, { role: "assistant", content: "visible fixture" }, user("follow up")]))
+  const [prep, actual, follow] = f.executions().map(call => call.body)
+  assert.equal(prep.taskId, actual.taskId)
+  assert.equal(follow.taskId, actual.taskId)
+  assert.equal(prep.isFirstQuery, true)
+  assert.equal(actual.isFirstQuery, false)
+  assert.deepEqual(prep.tools, [])
+  assert.deepEqual(prep.toolUseResults, [])
+  assert.doesNotMatch(JSON.stringify(prep), /final fixture|fixture result|initial fixture/)
+  assert.match(actual.query, /final fixture/)
+  assert.match(actual.query, /fixture result/)
+  assert.equal(actual.tools.length, 1)
+  assert.equal(prep.contexts[0].images.length, 9)
+  assert.deepEqual([...prep.contexts[0].imageIds, ...actual.contexts[0].imageIds], Array.from({length:18}, (_, i) => i + 3))
+  assert.equal(f.calls.filter(call => call.url.endsWith("/upload")).length, 18)
+  assert.deepEqual(follow.contexts, [])
+  assert.doesNotMatch(follow.query, /fixture result/)
+})
+
+test("an interrupted image preparation cannot submit the real request or leave the session busy", async () => {
+  const f = await fixture(body => body.contexts.length ? [{ content: { type: "ANSWER", detail: { delta: "ACK" } } }] : answer("recovered"))
+  const input = largeHistory()
+  const failed = await f.request(input)
+  assert.equal(failed.status, 502)
+  const error = await failed.text()
+  assert.match(error, /image_preparation/)
+  assert.match(error, /ended before its completion event/)
+  assert.doesNotMatch(error, /initial fixture|fixture result|final fixture/)
+  assert.equal(f.executions().length, 1)
+  assert.equal((await message(await f.request([input[0]]))).content, "recovered")
+  assert.equal(f.executions().length, 2)
+})
+
+for (const stream of [false, true]) test(`a provider retry signal is explicit, sanitized and never replays the request (stream=${stream})`, async () => {
+  const f = await fixture(() => [{ content: { type: "NEED_RETRY_EXCEPTION", detail: { exceptionMsg: "opaque-private-value" } } }])
+  const response = await f.request([user([imagePart])], {stream})
+  assert.equal(response.status, stream ? 200 : 502)
+  const raw = await response.text()
+  assert.match(raw, /NEED_RETRY_EXCEPTION/)
+  assert.match(raw, /provider_retry_requested/)
+  assert.match(raw, /upload_images/)
+  assert.doesNotMatch(raw, /opaque-private-value|stream ended|finish_reason":"stop"/)
+  assert.equal(f.executions().length, 1)
+})
+
+test("an unexpected native call cannot escape the image-only preparation turn", async () => {
+  const f = await fixture(() => toolAnswer("echo"))
+  const raw = await (await f.request(largeHistory(), { stream: true })).text()
+  assert.match(raw, /Unexpected image preparation event/)
+  assert.doesNotMatch(raw, /"tool_calls"|native argument|fixture result/)
+  assert.equal(f.executions().length, 1)
+})
+
+test("quota exhaustion during image preparation remains a quota error", async () => {
+  const f = await fixture(() => [{ content: { type: "QUOTA_EXCEED" } }])
+  const response = await f.request(largeHistory())
+  assert.equal(response.status, 429)
+  assert.equal((await response.json()).error.code, "comate_quota_exceeded")
+  assert.equal(f.executions().length, 1)
+})

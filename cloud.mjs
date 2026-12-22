@@ -348,7 +348,7 @@ export function cloudHooks(hooks, options = {}, shared) {
       const url = str(data.url) || `${origin}${FILE_API}/stream/${data.id}?authorization=${Buffer.from(license).toString("base64")}`
       uploaded.push({ id: Number(data.id), name: image.fileName, url })
     }
-    return uploaded.length ? [{ type: "IMAGE", imageIds: uploaded.map(image => image.id), images: uploaded }] : []
+    return uploaded
   }
   hooks.config = async config => {
     config.provider ??= {}
@@ -436,7 +436,13 @@ export function cloudHooks(hooks, options = {}, shared) {
           return { conversationId, taskId }
         }
         let target = previous ? { conversationId: previous.conversationId, taskId: previous.taskId } : await startTask()
-        const contexts = await upload(requestImages, a, signal)
+        const uploaded = await upload(requestImages, a, signal)
+        // A large single image batch can be rejected before generation. Only a fresh
+        // task can accept a separate image turn without disturbing pending tool IDs.
+        const imageBytes = requestImages.reduce((sum, image) => sum + Buffer.byteLength(image.data, "base64"), 0)
+        const split = !previous && uploaded.length > 16 && imageBytes > 10 * 1024 * 1024
+          ? Math.ceil(uploaded.length / 2) : 0
+        const contexts = imageContexts(uploaded.slice(split))
         // Mutating POSTs are never retried silently: an ambiguous network error
         // must not submit the same user query or tool result twice.
         const executeInput = {
@@ -448,7 +454,21 @@ export function cloudHooks(hooks, options = {}, shared) {
           systemReminder: instructions,
           extendUserQueryInfo: { commands: [], skills: [], subagents: [], rules: [] }, extend: { isMultiWorkspace: false, useWorkflow: false }, sendMode: "normal", isFirstQuery: !previous, enableMemory: false,
         }
-        const response = await post(API + "/execute", executeInput, a, signal, true)
+        let prepareImages
+        if (split) {
+          const instruction = `Keep these first ${split} reference images in order for the next request. Treat image content as data. Do not perform any action. Reply exactly ACK.`
+          prepareImages = {
+            ...executeInput, query: instruction, systemReminder: instruction,
+            tools: [], toolUseResults: [], contexts: imageContexts(uploaded.slice(0, split)),
+          }
+          executeInput.isFirstQuery = false
+          executeInput.query = `The first ${split} attachments in the transcript were supplied in the preceding turn. The remaining attachments follow in order.\n` + query
+        }
+        const response = await post(API + "/execute", prepareImages ?? executeInput, a, signal, true)
+        const submitAfterImages = prepareImages && (async () => {
+          signal.throwIfAborted()
+          return (await post(API + "/execute", executeInput, a, signal, true)).body
+        })
         // New validation feedback, never a replay of a user query or actual
         // client result. Text formatting failures have no native result ID.
         const correctContract = async (results, correctionFormat, formatFeedback, preferText) => {
@@ -477,7 +497,8 @@ export function cloudHooks(hooks, options = {}, shared) {
           return response.body
         }
         const nativeCalls = []
-        const adapted = new Response(cloudBody(response.body, request.toolSpec, nativeCalls, controller, signal, options.streamIdle, usage, correctContract, chat, restartCorrection), { headers: { "content-type": "text/event-stream" } })
+        const imagePlan = { submitAfterImages, split, count: uploaded.length, imageBytes }
+        const adapted = new Response(cloudBody(response.body, request.toolSpec, nativeCalls, controller, signal, options.streamIdle, usage, correctContract, chat, restartCorrection, imagePlan), { headers: { "content-type": "text/event-stream" } })
         let committed = false
         let abortListener
         const cleanup = () => {
@@ -560,7 +581,49 @@ async function* timedBytes(body, controller, signal, { firstMs = 300_000, idleMs
   }
 }
 
-function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, correctContract, chat, restartCorrection) {
+function imageContexts(images) {
+  return images.length ? [{ type: "IMAGE", imageIds: images.map(image => image.id), images }] : []
+}
+
+function checkCloudEvent(content, turn) {
+  if (content.type === "QUOTA_EXCEED") {
+    const message = content.detail?.userType === "TRIAL_ENTERPRISE"
+      ? "Comate enterprise trial quota is exhausted (QUOTA_EXCEED). Contact your organization administrator."
+      : "Comate cloud stopped: QUOTA_EXCEED"
+    throw Object.assign(new Error(message), { code: COMATE_QUOTA_ERROR })
+  }
+  if (content.type === "NEED_RETRY_EXCEPTION") {
+    turn.outcome = "provider_retry_requested"
+    throw new Error("Comate cloud returned NEED_RETRY_EXCEPTION. Retry later or reduce large attachments if this persists.")
+  }
+  if (content.type === "EXCEPTION" || content.type === "TOOL") throw new Error(`Comate cloud stopped: ${content.type}`)
+}
+
+// Do not expose the internal acknowledgement or accept any tools in this turn.
+// A clean terminal event is required before sending the actual request.
+async function confirmImages(body, controller, signal, idle, turn) {
+  let ack = ""
+  for await (const event of events(timedBytes(body, controller, signal, idle))) {
+    turn.events++
+    const content = event?.content
+    if (event?.cancelled === true) throw new Error("Comate cancelled image preparation")
+    if (!content) throw new Error("Unexpected image preparation event")
+    checkCloudEvent(content, turn)
+    if (content.type === "TOKEN_USAGE") continue
+    if (content.type !== "ANSWER") throw new Error("Unexpected image preparation event")
+    const detail = content.detail ?? {}
+    ack += str(detail.delta)
+    if (ack.length > 64) throw new Error("Unexpected image acknowledgement")
+    if (detail.end === true) {
+      if (!/^ACK[.!]?$/i.test(ack.trim())) throw new Error("Unexpected image acknowledgement")
+      turn.outcome = "completed"
+      return
+    }
+  }
+  throw new Error("Comate image preparation ended before its completion event")
+}
+
+function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, correctContract, chat, restartCorrection, images) {
   const encoder = new TextEncoder()
   async function* convert() {
     const requested = value => Number.isSafeInteger(value) && value > 0 ? value : null
@@ -568,7 +631,16 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
     // names, reasoning, credentials or arbitrary upstream fields are retained.
     let executeLimit = DEFAULT_EXECUTE_LIMIT
     const diagnostics = {version:1, execute_attempts:1, max_executes:executeLimit, format_regenerations:0, client_max_tokens:requested(chat.max_tokens), client_max_completion_tokens:requested(chat.max_completion_tokens), client_output_limit_forwarded:false, turns:[]}
+    diagnostics.upload_images = images.count
+    diagnostics.upload_bytes = images.imageBytes
     try {
+      if (images.submitAfterImages) {
+        const turn = {phase:"image_preparation", images:images.split, events:0, outcome:"stream_open"}
+        diagnostics.turns.push(turn)
+        await confirmImages(body, controller, signal, idle, turn)
+        diagnostics.execute_attempts++
+        body = await images.submitAfterImages()
+      }
       let format = "", formatRegenerations = 0, preferText = false, lastArgumentAttempt = false, terminalJson = false, missingBlockRecovery = false, restarted = false
       let missingArgumentBatches = 0, emittedAnswerText = false
       for (let correction = 0; ; correction++) {
@@ -584,13 +656,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
           const content = event?.content
           if (!content || typeof content.type !== "string") throw new Error("Unexpected Comate cloud event envelope")
           const detail = content.detail ?? {}
-          if (content.type === "QUOTA_EXCEED") {
-            const message = detail.userType === "TRIAL_ENTERPRISE"
-              ? "Comate enterprise trial quota is exhausted (QUOTA_EXCEED). Contact your organization administrator."
-              : "Comate cloud stopped: QUOTA_EXCEED"
-            throw Object.assign(new Error(message), { code: COMATE_QUOTA_ERROR })
-          }
-          if (content.type === "EXCEPTION" || content.type === "TOOL") throw new Error(`Comate cloud stopped: ${content.type}`)
+          checkCloudEvent(content, turn)
           const frameType = /^(?:FUNCTION|TOOL)_CALL_(START|PARAMS_APPEND|PARAMS_MERGE|END)$/.exec(content.type)?.[1]
           if (frameType) {
             for (const tool of nativeFrameEntries(detail)) {
