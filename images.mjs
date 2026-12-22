@@ -3,7 +3,9 @@ import { ProtocolRequestError } from "./protocol.mjs"
 
 const TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"])
 export const IMAGE_MAX_BYTES = 10 * 1024 * 1024
-export const IMAGES_MAX = 5
+// Bound upload fan-out and retain the original worst-case decoded payload.
+export const IMAGES_MAX = 32
+const TOTAL_IMAGE_BYTES = 50 * 1024 * 1024
 const fail = (message) => { throw new ProtocolRequestError(message) }
 
 function imageOf(part) {
@@ -54,7 +56,16 @@ export function normalizeMessages(messages) {
 
 export function imagesFrom(images, from = 0, exclude = new Set()) {
   const out = []
-  for (const [index, list] of images) if (index >= from && !exclude.has(index)) out.push(...list)
-  if (out.length > IMAGES_MAX) fail(`A cloud request supports at most ${IMAGES_MAX} image uploads`)
+  let bytes = 0
+  for (const [index, list] of images) {
+    if (index < from || exclude.has(index)) continue
+    for (const image of list) {
+      if (out.length >= IMAGES_MAX) fail(`Comate plugin upload limit is ${IMAGES_MAX} images including replayed history. Reduce attachments or start a new chat.`)
+      // imageOf already verified canonical base64. Count decoded bytes without allocating another buffer.
+      bytes += Buffer.byteLength(image.data, "base64")
+      if (bytes > TOTAL_IMAGE_BYTES) fail("Comate plugin upload limit is 50 MiB decoded including replayed history. Reduce attachments or start a new chat.")
+      out.push(image)
+    }
+  }
   return out
 }

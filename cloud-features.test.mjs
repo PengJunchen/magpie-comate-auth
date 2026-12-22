@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { setImmediate as nextTick } from "node:timers/promises"
 import { ComateAuthPlugin } from "./index.mjs"
-import { normalizeMessages, IMAGE_MAX_BYTES } from "./images.mjs"
+import { normalizeMessages, imagesFrom, IMAGE_MAX_BYTES, IMAGES_MAX } from "./images.mjs"
 
 const tools = [{ type: "function", function: { name: "echo", parameters: { type: "object", properties: { text: { type: "string" } } } } }]
 const user = content => ({ role: "user", content })
@@ -150,12 +150,49 @@ for (const part of [imagePart, { type: "input_image", image_url: "data:image/png
 for (const part of [{ type: "image_url", image_url: { url: "https://example.com/image.png" } }, { type: "input_image", image_url: "data:image/png;base64,%%%=" }, { type: "document", source: {} }]) test(`invalid input is rejected before cloud I/O: ${part.type}`, async () => {
   const f = await fixture(); assert.equal((await f.request([user([part])])).status, 400); assert.equal(f.calls.length, 0)
 })
-test("image count and decoded size are bounded with explicit errors", async () => {
+test("compacted history replays ten tool images in order and a follow-up uploads only new input", async () => {
   const f = await fixture()
-  assert.equal((await f.request([user(Array(6).fill(imagePart))])).status, 400)
+  const messages = [user("summary")]
+  const data = Array.from({ length: 10 }, (_, i) => Buffer.from(`fixture-${i}`).toString("base64"))
+  for (const [i, value] of data.entries()) {
+    const id = `call_${i}`
+    messages.push({ role: "assistant", tool_calls: [{ id, type: "function", function: { name: "echo", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: id, content: [{ type: "input_image", image_url: `data:image/png;base64,${value}` }] })
+  }
+  messages.push(user("continue"))
+  const reply = await message(await f.request(messages))
+  const uploads = () => f.calls.filter(call => call.url.endsWith("/upload")).map(call => call.body.fileData)
+  assert.deepEqual(uploads(), data)
+  const first = f.executions()[0].body
+  assert.deepEqual(first.contexts[0].imageIds, data.map((_, i) => i + 3))
+  assert.equal(first.query.match(/\[Attached image\]/g).length, 10)
+  for (const value of data) assert.ok(!first.query.includes(value))
+  await message(await f.request([...messages, reply, user([imagePart])]))
+  assert.deepEqual(uploads(), [...data, "aW1hZ2U="])
+  assert.equal(f.executions()[1].body.taskId, first.taskId)
+})
+
+test("a single user message can contain more than five images", async () => {
+  const f = await fixture()
+  await message(await f.request([user(Array(IMAGES_MAX).fill(imagePart))]))
+  assert.equal(f.executions()[0].body.contexts[0].imageIds.length, IMAGES_MAX)
+})
+
+test("aggregate byte budget includes only images actually uploaded", () => {
+  const full = { data: Buffer.alloc(IMAGE_MAX_BYTES).toString("base64") }
+  const images = new Map([[0, [full]], [1, Array(5).fill(full)], [2, [{ data: "YQ==" }]]])
+  assert.throws(() => imagesFrom(images, 1), /50 MiB/)
+  assert.equal(imagesFrom(images, 1, new Set([2])).length, 5)
+})
+
+test("image count and decoded size fail before any network I/O", async () => {
+  const f = await fixture()
+  const tooMany = await f.request([user(Array(IMAGES_MAX + 1).fill(imagePart))])
+  assert.equal(tooMany.status, 400)
+  assert.match(await tooMany.text(), /including replayed history/)
   const oversized = { type: "image", source: { type: "base64", media_type: "image/png", data: Buffer.alloc(IMAGE_MAX_BYTES + 1).toString("base64") } }
   assert.equal((await f.request([user([oversized])])).status, 400)
-  assert.equal(f.executions().length, 0)
+  assert.equal(f.calls.length, 0)
 })
 
 test("continuous activity passes ten minutes without a total turn timeout", async t => {
