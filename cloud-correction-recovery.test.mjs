@@ -117,6 +117,83 @@ function textBlock(body, calls) {
   return answer(markerPair(body, calls))
 }
 
+const writeTool = {
+  type: 'function',
+  function: {
+    name: 'write',
+    parameters: {
+      type: 'object',
+      properties: { file_path: { type: 'string' }, content: { type: 'string' } },
+      required: ['file_path', 'content'], additionalProperties: false,
+    },
+  },
+}
+
+function rejectedWrites(round, other) {
+  const missing = native('missing-' + round, { content: 'PRIVATE_BODY'.repeat(3000) }, 'write')
+  const second = other === 'unoffered'
+    ? native('other-' + round, {}, 'unavailable')
+    : native('other-' + round, { file_path: 'PRIVATE_PATH', content: [] }, 'write')
+  return round % 2 ? [missing, second, end] : [second, missing, end]
+}
+
+for (const stream of [false, true]) for (const other of ['invalid', 'unoffered']) {
+  test(`mixed rejections cannot mask a missing write path (stream=${stream}, other=${other})`, async () => {
+    const args = { file_path: 'scratch/correct.txt', content: 'complete replacement' }
+    const f = await fixture([
+      rejectedWrites(1, other), rejectedWrites(2, other),
+      [native('accepted', args, 'write'), end], answer('Continued.'),
+    ], { tools: [writeTool] })
+    const first = await success(await f.request(user, { stream }), stream)
+    assert.equal(first.tool_calls.length, 1)
+    const [call] = first.tool_calls
+    assert.equal(call.function.name, 'write')
+    assert.deepEqual(JSON.parse(call.function.arguments), args)
+    assert.doesNotMatch(first.raw, /PRIVATE_BODY|PRIVATE_PATH/)
+    assert.equal(f.executions.length, 3)
+    const [initial, correction, retry] = f.executions
+    assert.match(initial.systemReminder, /file_path before content/)
+    for (const body of [correction, retry]) {
+      assert.deepEqual(body.tools, [])
+      assert.deepEqual(body.contexts, [])
+      assert.equal(body.taskId, initial.taskId)
+      assert.ok(body.toolUseResults.every(result => result.success === false))
+      assert.match(body.toolUseResults.find(result => result.id.startsWith('missing-')).message, /file_path/)
+    }
+    assert.deepEqual(correction.toolUseResults.map(r => r.id), ['missing-1', 'other-1'])
+    assert.deepEqual(retry.toolUseResults.map(r => r.id), ['other-2', 'missing-2'])
+    await success(await f.request([...user,
+      { role: 'assistant', content: null, tool_calls: [call] },
+      { role: 'tool', tool_call_id: call.id, content: 'TEST_RECEIPT' },
+    ]))
+    assert.deepEqual(f.executions[3].toolUseResults, [
+      { id: 'accepted', name: 'write', params: args, success: true, message: 'TEST_RECEIPT' },
+    ])
+  })
+}
+
+test('mixed write recovery stays bounded and reports rejection categories without values', async () => {
+  const f = await fixture([
+    rejectedWrites(1, 'invalid'), rejectedWrites(2, 'unoffered'),
+    rejectedWrites(3, 'invalid'), rejectedWrites(4, 'invalid'),
+  ], { tools: [writeTool] })
+  const raw = await failure(await f.request(user, { stream: false }), /rejected arguments/, false)
+  assert.equal(f.executions.length, 4)
+  assert.doesNotMatch(raw, /PRIVATE_BODY|PRIVATE_PATH|missing-1|other-2/)
+  const message = JSON.parse(raw).error.message
+  const diagnostics = JSON.parse(message.split(' [comate_diagnostics=')[1].slice(0, -1))
+  assert.equal(diagnostics.max_executes, 4)
+  assert.deepEqual(diagnostics.turns.map(t => [t.missing_argument_calls, t.invalid_argument_calls, t.unoffered_calls]),
+    [[1, 1, 0], [1, 0, 1], [1, 1, 0], [1, 1, 0]])
+  assert.ok(JSON.stringify(diagnostics).length < 4000)
+})
+
+test('a mixed rejection still respects parallel_tool_calls=false', async () => {
+  const f = await fixture([rejectedWrites(1, 'invalid')], { tools: [writeTool] })
+  await failure(await f.request(user, { parallel_tool_calls: false }), /file_path/)
+  assert.equal(f.executions.length, 1)
+})
+
 const patchTool = {
   type: 'function',
   function: {

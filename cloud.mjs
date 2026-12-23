@@ -277,9 +277,14 @@ function nativeInstructions(spec, textCorrection = false) {
   const functionNamesRule = textCorrection
     ? "Only the exact original client names below are valid in this text correction; do not use aliases."
     : "The client schemas and supported native function aliases are explicit below. Prefer the client name when available; otherwise a listed native alias may request the same client capability using its native arguments, which the adapter maps and validates."
+  const write = contract.functions.some(({ name, parameters }) =>
+    ["write", "Write", "write_file"].includes(name) && ["file_path", "content"].every(key =>
+      parameters.properties?.[key]?.type === "string" && parameters.required?.includes(key)))
+    ? " For file writes, put file_path before content in the same call. Never guess a path or split one write across calls. For large files prefer one small complete operation at a time using available editing tools."
+    : ""
   const todo = actionTodoSchema(spec) ? " Client todo_write takes one action at a time. The native todos array has different semantics. When the adapter supplies a correction marker, follow that correction format." : ""
   const format = textCorrection ? "For this correction, use the client text-call format below and return a complete block; never simulate results." : "Use structured native function requests, not textual tool markers or simulated results."
-  return `You are serving a remote client. Interpret the JSON-lines transcript by its roles and answer its latest turn. ${format} The client alone executes tools after validation; wait for its actual results. Available client function names: ${JSON.stringify(names)}. ${functionNamesRule} Never use provider-side TOOL execution. Do not invent functions, undeclared fields or capabilities. ${capabilityRule} ${choice} ${spec.parallel ? "" : "Call at most one function."}${todo}\nClient tool contract (JSON): ${JSON.stringify(contract)}`
+  return `You are serving a remote client. Interpret the JSON-lines transcript by its roles and answer its latest turn. ${format} The client alone executes tools after validation; wait for its actual results. Available client function names: ${JSON.stringify(names)}. ${functionNamesRule} Never use provider-side TOOL execution. Do not invent functions, undeclared fields or capabilities. ${capabilityRule} ${choice} ${spec.parallel ? "" : "Call at most one function."}${todo}${write}\nClient tool contract (JSON): ${JSON.stringify(contract)}`
 }
 const textContent = content => typeof content === "string" ? content : Array.isArray(content) ? content.map(part => str(part?.text)).join("") : str(content?.text)
 
@@ -656,7 +661,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
       let missingArgumentBatches = 0, emittedAnswerText = false
       for (let correction = 0; ; correction++) {
         const phase = correction === 0 ? "initial" : restarted ? "fresh_task_recovery" : terminalJson ? "terminal_json_recovery" : formatRegenerations ? "format_regeneration" : lastArgumentAttempt ? "argument_retry" : "contract_correction"
-        const turn = {phase, events:0, answer_chars:0, answer_bytes:0, reasoning_chars:0, native_calls:0, rejected_calls:0, pending_native_calls:0, native_input_fields:0, native_command_frames:0, missing_argument_calls:0, terminal_answer:false, provider_stop:"not_reported", outcome:"stream_open"}
+        const turn = {phase, events:0, answer_chars:0, answer_bytes:0, reasoning_chars:0, native_calls:0, rejected_calls:0, pending_native_calls:0, native_input_fields:0, native_command_frames:0, missing_argument_calls:0, invalid_argument_calls:0, unoffered_calls:0, terminal_answer:false, provider_stop:"not_reported", outcome:"stream_open"}
         diagnostics.turns.push(turn)
         const live = new Map(), completed = [], rejected = [], batch = []
         const nativeStart = nativeCalls.length
@@ -698,6 +703,8 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                   rejected.push({ call: completedCall, error })
                   turn.rejected_calls++
                   if (error.missingArgument === true) turn.missing_argument_calls++
+                  else if (error instanceof UnofferedToolError) turn.unoffered_calls++
+                  else turn.invalid_argument_calls++
                 }
                 usage.tool(completedCall)
                 live.delete(tool.id)
@@ -731,7 +738,9 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
               if (live.size) throw new Error("Comate ended with incomplete tool arguments")
               if (rejected.length) {
                 turn.outcome = "native_contract_rejected"
-                const missingArgument = rejected.every(({error}) => error.missingArgument === true)
+                // A second rejection (e.g. an unsupported option) must not mask
+                // a missing field. Withhold the entire batch and validate its replacement.
+                const missingArgument = rejected.some(({error}) => error.missingArgument === true)
                 if (!spec.parallel && batch.length > 1) throw rejected[0].error
                 if (missingArgument) missingArgumentBatches++
                 // A format regeneration can fall back to native calls with missing
