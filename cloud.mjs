@@ -149,7 +149,8 @@ function nativeFrameEntry(tool, openAiEnvelope = false) {
   if (carriers.some(({ value }) => !nativeCarrierEqual(value, carriers[0].value))) {
     throw new Error("Conflicting Comate tool argument carriers")
   }
-  return { id: idValues[0], name: nameValues[0] ?? "", input: carriers[0]?.value }
+  const v1Input = !openAiEnvelope && tool.type === "tool_use" && tool.version === 1 && carriers[0]?.source === "input"
+  return { id: idValues[0], name: nameValues[0] ?? "", input: carriers[0]?.value, v1Input }
 }
 
 function nativeFrameEntries(detail) {
@@ -170,16 +171,26 @@ function nativeFrameEntries(detail) {
   return nonEmpty[0]
 }
 
-function mergeNativeArguments(call, input, frameType) {
+function mergeNativeArguments(call, { input, v1Input }, frameType, complete) {
   if (input === undefined) return
   if (typeof input === "string") {
-    const complete = nativeArgumentObject(input)
     if (frameType === "PARAMS_APPEND") {
-      call.rawInput = (call.rawInput ?? "") + input
+      // Comate v1 can repeat the entire JSON prefix on each APPEND. Other
+      // carriers (including function.arguments) send genuine deltas.
+      const previous = call.rawInput ?? ""
+      if (v1Input && previous.trimStart().startsWith("{") && input.startsWith(previous)) {
+        call.cumulativeInput = true
+        call.rawInput = input
+        return
+      }
+      if (call.cumulativeInput) throw new Error("Conflicting Comate tool argument snapshots")
+      call.rawInput = previous + input
       if (call.rawInput.length > MAX_TOOL_TEXT_CHARS) throw new Error("Comate native arguments are too large")
       return
     }
     if (frameType === "END" && complete) {
+      // Check the original bytes before JSON serialization normalizes whitespace.
+      if (v1Input && call.rawInput && input.startsWith(call.rawInput)) call.rawInput = input
       if (call.completeInput && !sameJson(call.completeInput, complete)) throw new Error("Conflicting Comate tool argument carriers")
       call.completeInput = complete
       return
@@ -670,7 +681,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
               const fieldCount = inputObject ? Object.keys(inputObject).length : input === undefined ? 0 : 1
               turn.native_input_fields += fieldCount
               if (inputObject && Object.entries(inputObject).some(([key, value]) => (key === "command" || key === "cmd") && str(value).trim())) turn.native_command_frames++
-              mergeNativeArguments(call, input, frameType)
+              mergeNativeArguments(call, tool, frameType, inputObject)
               live.set(tool.id, call)
               turn.pending_native_calls = live.size
               if (frameType === "END") {

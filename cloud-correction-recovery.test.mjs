@@ -117,6 +117,94 @@ function textBlock(body, calls) {
   return answer(markerPair(body, calls))
 }
 
+const patchTool = {
+  type: 'function',
+  function: {
+    name: 'apply_patch',
+    parameters: {
+      type: 'object', properties: { input: { type: 'string' } },
+      required: ['input'], additionalProperties: false,
+    },
+  },
+}
+const snapshot = input => ({ type: 'tool_use', version: 1, name: 'apply_patch', input })
+
+for (const stream of [true, false]) {
+  test(`cumulative Comate JSON prefixes count once and preserve result correlation (stream=${stream})`, async () => {
+    const id = 'cumulative-patch'
+    const params = { input: '+row "重复"\\text\n'.repeat(120) }
+    const raw = '{"input": ' + JSON.stringify(params.input) + '}'
+    const prefixes = []
+    for (let i = 2; i < raw.length; i += 4) prefixes.push(raw.slice(0, i))
+    prefixes.push(prefixes.at(-1)) // duplicate before END
+    if (stream) prefixes.push(raw) // END can also supply the last few characters
+    assert.ok(prefixes.reduce((total, s) => total + s.length, 0) > 256 * 1024)
+    const f = await fixture([[
+      nativeStart(id, snapshot('')),
+      ...prefixes.map(prefix => nativeAppend(id, snapshot(prefix))),
+      nativeEnd(id, snapshot(raw)), end,
+    ], answer('Received.')], { tools: [patchTool] })
+    const result = await success(await f.request(user, { stream }), stream)
+    assert.equal(result.tool_calls.length, 1)
+    const [call] = result.tool_calls
+    assert.equal(call.function.name, 'apply_patch')
+    assert.deepEqual(JSON.parse(call.function.arguments), params)
+    await success(await f.request([...user,
+      { role: 'assistant', content: null, tool_calls: [call] },
+      { role: 'tool', tool_call_id: call.id, content: 'TEST_RESULT' },
+    ]))
+    assert.deepEqual(f.executions[1].toolUseResults, [
+      { id, name: 'apply_patch', params, success: true, message: 'TEST_RESULT' },
+    ])
+    assert.equal(f.executions.length, 2)
+  })
+}
+
+test('interleaved snapshots and repeated genuine deltas stay scoped to each native call', async () => {
+  const f = await fixture([[
+    nativeAppend('a', snapshot('{"in')),
+    nativeAppend('b', { name: 'read', input: { path: 'same/' } }),
+    nativeAppend('c', { function: { name: 'read', arguments: '{"path":"' } }),
+    nativeAppend('a', snapshot('{"input":"one"}')),
+    nativeAppend('b', { input: { path: 'same/' } }),
+    nativeAppend('c', { function: { arguments: 'two' } }),
+    nativeAppend('c', { function: { arguments: 'two' } }),
+    nativeEnd('a', snapshot('{"input":"one"}')),
+    nativeEnd('b', { input: { path: 'file' } }),
+    nativeEnd('c', { function: { arguments: '"}' } }), end,
+  ]], { tools: [patchTool, read] })
+  const { tool_calls } = await success(await f.request())
+  assert.deepEqual(tool_calls.map(call => JSON.parse(call.function.arguments)),
+    [{ input: 'one' }, { path: 'same/same/file' }, { path: 'twotwo' }])
+})
+
+test('inconsistent or truncated cumulative input fails before tool dispatch', async () => {
+  for (const tail of [
+    [nativeAppend('a', snapshot('{"input":"changed"}')), nativeEnd('a', {})],
+    [nativeEnd('a', snapshot('{"input":"changed"}'))],
+    [nativeEnd('a', {})],
+  ]) {
+    const f = await fixture([[
+      nativeAppend('a', snapshot('{"in')),
+      nativeAppend('a', snapshot('{"input":"original')),
+      ...tail, end,
+    ]], { tools: [patchTool] })
+    await failure(await f.request(), /conflicting|incomplete/i)
+  }
+})
+
+test('oversized individual snapshots and assembled JSON deltas still fail before dispatch', async () => {
+  const chunk = 'x'.repeat(128 * 1024)
+  for (const frames of [
+    [nativeAppend('a', snapshot('{"in')), nativeAppend('a', snapshot(JSON.stringify({ input: chunk + chunk })))],
+    [nativeAppend('a', { name: 'apply_patch', arguments: '{"input":"' + chunk }),
+      nativeAppend('a', { arguments: chunk + '"}' })],
+  ]) {
+    const f = await fixture([[...frames, nativeEnd('a', {}), end]], { tools: [patchTool] })
+    await failure(await f.request(), /native arguments are too large/i)
+  }
+})
+
 test('string function.arguments fragments are assembled before schema validation and retain native result correlation', async () => {
   const id = 'native-fragment-call'
   const path = 'scratch/keep.txt'
