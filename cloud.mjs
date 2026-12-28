@@ -601,11 +601,26 @@ function imageContexts(images) {
   return images.length ? [{ type: "IMAGE", imageIds: images.map(image => image.id), images }] : []
 }
 
+function quotaMessage(detail) {
+  if (detail?.userType === "TRIAL_ENTERPRISE") {
+    return "Comate enterprise trial quota is exhausted (QUOTA_EXCEED). Contact your organization administrator."
+  }
+  if (detail?.userType === "DUMATE_ENTERPRISE") {
+    // Cards may contain private identifiers or links. Only classify a known
+    // notice and return local text, never the upstream message itself.
+    const cards = detail.userActions?.cards
+    if (Array.isArray(cards) && cards.some(card => /^您?本月的?资源点额度已用完(?:[，。！]|$)/u.test(str(card?.message).trim()))) {
+      return "Comate 本月资源点额度已用完，请联系企业管理员调整额度（QUOTA_EXCEED）。"
+    }
+    return "Comate 企业账号当前额度受限，请联系企业管理员核查可用额度（QUOTA_EXCEED）。"
+  }
+  return "Comate cloud stopped: QUOTA_EXCEED"
+}
+
 function checkCloudEvent(content, turn) {
   if (content.type === "QUOTA_EXCEED") {
-    const message = content.detail?.userType === "TRIAL_ENTERPRISE"
-      ? "Comate enterprise trial quota is exhausted (QUOTA_EXCEED). Contact your organization administrator."
-      : "Comate cloud stopped: QUOTA_EXCEED"
+    turn.outcome = "quota_exceeded"
+    const message = quotaMessage(content.detail)
     throw Object.assign(new Error(message), { code: COMATE_QUOTA_ERROR })
   }
   if (content.type === "NEED_RETRY_EXCEPTION") {

@@ -161,6 +161,37 @@ for (const stream of [false, true]) test(`enterprise quota stays a typed error (
   assert.equal(x.calls.filter(call => call.url.endsWith('/execute')).length, 1)
 })
 
+for (const stream of [false, true]) test(`monthly enterprise resource limit is actionable and redacted (stream=${stream})`, async () => {
+  const x = await setup([{content:{type:'QUOTA_EXCEED', detail:{
+    userType:'DUMATE_ENTERPRISE', key:'private-key',
+    userActions:{cards:[null, {message:'unrelated'}, {message:'本月资源点额度已用完。private-link'}]},
+  }}}])
+  const response = await x.fetchChat({stream})
+  assert.equal(response.status, stream ? 200 : 429)
+  const body = await response.text()
+  const error = stream
+    ? body.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6))).find(frame => frame.error).error
+    : JSON.parse(body).error
+  assert.equal(error.code, 'comate_quota_exceeded')
+  assert.match(error.message, /本月资源点额度已用完.*企业管理员.*QUOTA_EXCEED/)
+  assert.match(error.message, /"outcome":"quota_exceeded"/)
+  assert.doesNotMatch(body, /private-key|private-link|unrelated|DUMATE_ENTERPRISE|trial|"finish_reason":"stop"/)
+  assert.equal(x.calls.filter(call => call.url.endsWith('/execute')).length, 1)
+})
+
+test('unrecognized enterprise notices do not imply monthly exhaustion or trial status', async () => {
+  for (const cards of [undefined, {}, [{message:123}], [{message:'本月资源点额度已用完？private-value'}]]) {
+    const x = await setup([{content:{type:'QUOTA_EXCEED', detail:{userType:'DUMATE_ENTERPRISE', userActions:{cards}}}}])
+    const response = await x.fetchChat({})
+    assert.equal(response.status, 429)
+    assert.equal(response.headers.get('X-Magpie-Sign-In'), 'kept')
+    const {error} = await response.json()
+    assert.equal(error.code, 'comate_quota_exceeded')
+    assert.match(error.message, /企业账号当前额度受限/)
+    assert.doesNotMatch(error.message, /本月|trial|private-value/)
+  }
+})
+
 test('quota without an upstream account type stays generic', async () => {
   const x = await setup([{content:{type:'QUOTA_EXCEED'}}])
   const response = await x.fetchChat({})
