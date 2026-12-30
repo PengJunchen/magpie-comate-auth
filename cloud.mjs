@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import * as discovery from "./discovery.mjs"
-import { buildQuery, COMATE_QUOTA_ERROR, events, MAX_TOOL_TEXT_CHARS, INVALID_TOOL_MARKER, parseToolCalls, ToolTextParser } from "./protocol.mjs"
+import { buildQuery, COMATE_QUOTA_ERROR, COMATE_RESTRICTION_ERROR, isComateLimitCode, events, MAX_TOOL_TEXT_CHARS, INVALID_TOOL_MARKER, parseToolCalls, ToolTextParser } from "./protocol.mjs"
 import { normalizeMessages, imagesFrom } from "./images.mjs"
 import { clientToolCall, clientToolContract, UnofferedToolError, ToolContractError } from "./tool-adapter.mjs"
 import { SESSION_HEADER, sessionKey, historyHash, catalogHash, continuation, nativeResults } from "./cloud-session.mjs"
@@ -601,27 +601,27 @@ function imageContexts(images) {
   return images.length ? [{ type: "IMAGE", imageIds: images.map(image => image.id), images }] : []
 }
 
-function quotaMessage(detail) {
-  if (detail?.userType === "TRIAL_ENTERPRISE") {
+// QUOTA_EXCEED also covers requests rejected without evidence of depletion.
+// Neither account type nor arbitrary card data is a reliable exhaustion signal.
+function exhaustionMessage(detail) {
+  const cards = detail?.userActions?.cards
+  if (!Array.isArray(cards)) return
+  const notice = pattern => cards.some(card => pattern.test(str(card?.message).trim()))
+  if (detail.userType === "DUMATE_ENTERPRISE" && notice(/^您?本月的?资源点额度已用完(?:[，。！]|$)/u)) {
+    return "Comate 本月资源点额度已用完，请联系企业管理员调整额度（QUOTA_EXCEED）。"
+  }
+  if (detail.userType === "TRIAL_ENTERPRISE" && notice(/^(?:您的?)?(?:企业)?试用额度已(?:用完|耗尽)(?:[，。！]|$)/u)) {
     return "Comate enterprise trial quota is exhausted (QUOTA_EXCEED). Contact your organization administrator."
   }
-  if (detail?.userType === "DUMATE_ENTERPRISE") {
-    // Cards may contain private identifiers or links. Only classify a known
-    // notice and return local text, never the upstream message itself.
-    const cards = detail.userActions?.cards
-    if (Array.isArray(cards) && cards.some(card => /^您?本月的?资源点额度已用完(?:[，。！]|$)/u.test(str(card?.message).trim()))) {
-      return "Comate 本月资源点额度已用完，请联系企业管理员调整额度（QUOTA_EXCEED）。"
-    }
-    return "Comate 企业账号当前额度受限，请联系企业管理员核查可用额度（QUOTA_EXCEED）。"
-  }
-  return "Comate cloud stopped: QUOTA_EXCEED"
 }
 
 function checkCloudEvent(content, turn) {
   if (content.type === "QUOTA_EXCEED") {
-    turn.outcome = "quota_exceeded"
-    const message = quotaMessage(content.detail)
-    throw Object.assign(new Error(message), { code: COMATE_QUOTA_ERROR })
+    const exhausted = exhaustionMessage(content.detail)
+    // Clients classify the full message, including diagnostic fields.
+    turn.outcome = exhausted ? "quota_exceeded" : "request_restricted"
+    const message = exhausted ?? "Comate 云端限制了本次请求，具体原因未确认。请稍后重试。"
+    throw Object.assign(new Error(message), { code: exhausted ? COMATE_QUOTA_ERROR : COMATE_RESTRICTION_ERROR })
   }
   if (content.type === "NEED_RETRY_EXCEPTION") {
     turn.outcome = "provider_retry_requested"
@@ -983,7 +983,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
     } catch (error) {
       const last = diagnostics.turns.at(-1)
       if (last?.outcome === "stream_open") last.outcome = "failed"
-      const errorCode = error.code === COMATE_QUOTA_ERROR ? COMATE_QUOTA_ERROR : undefined
+      const errorCode = isComateLimitCode(error.code) ? error.code : undefined
       yield frame({ type: "task_failed", errorCode, errorMessage: `${error.message} [comate_diagnostics=${JSON.stringify(diagnostics)}]` })
     }
   }

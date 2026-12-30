@@ -744,6 +744,8 @@ function chunkPieces(chunk, state) {
 }
 
 export const COMATE_QUOTA_ERROR = "comate_quota_exceeded"
+export const COMATE_RESTRICTION_ERROR = "comate_request_restricted"
+export const isComateLimitCode = code => code === COMATE_QUOTA_ERROR || code === COMATE_RESTRICTION_ERROR
 
 export function piecesOf(value, state) {
   if (!value || typeof value !== "object") return []
@@ -757,7 +759,7 @@ export function piecesOf(value, state) {
   }
   if (value.type === "task_failed") {
     const failure = { done: true, status: "failed", errorMessage: string(value.errorMessage) || string(value.error) }
-    if (value.errorCode === COMATE_QUOTA_ERROR) failure.errorCode = COMATE_QUOTA_ERROR
+    if (isComateLimitCode(value.errorCode)) failure.errorCode = value.errorCode
     return [failure]
   }
   if (value.type === "stream_done") return [{ done: true, status: "stream_done", errorMessage: "" }]

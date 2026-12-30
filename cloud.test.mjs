@@ -145,7 +145,7 @@ test('non-SSE and redirects do not become successful replies',async()=>{
 for (const stream of [false, true]) test(`enterprise quota stays a typed error (stream=${stream})`, async () => {
   const x = await setup([{content:{type:'QUOTA_EXCEED', detail:{
     userType:'TRIAL_ENTERPRISE', key:'private-upstream-id', autoModel:'',
-    userActions:{cards:[{message:'untrusted upstream text'}]},
+    userActions:{cards:[{message:'企业试用额度已用完。untrusted upstream text'}]},
   }}}])
   const response = await x.fetchChat({stream})
   assert.equal(response.status, stream ? 200 : 429)
@@ -179,28 +179,31 @@ for (const stream of [false, true]) test(`monthly enterprise resource limit is a
   assert.equal(x.calls.filter(call => call.url.endsWith('/execute')).length, 1)
 })
 
-test('unrecognized enterprise notices do not imply monthly exhaustion or trial status', async () => {
-  for (const cards of [undefined, {}, [{message:123}], [{message:'本月资源点额度已用完？private-value'}]]) {
-    const x = await setup([{content:{type:'QUOTA_EXCEED', detail:{userType:'DUMATE_ENTERPRISE', userActions:{cards}}}}])
-    const response = await x.fetchChat({})
-    assert.equal(response.status, 429)
-    assert.equal(response.headers.get('X-Magpie-Sign-In'), 'kept')
-    const {error} = await response.json()
-    assert.equal(error.code, 'comate_quota_exceeded')
-    assert.match(error.message, /企业账号当前额度受限/)
-    assert.doesNotMatch(error.message, /本月|trial|private-value/)
+for (const stream of [false, true]) test(`unconfirmed restrictions never signal exhausted quota to clients (stream=${stream})`, async () => {
+  for (const detail of [
+    undefined,
+    {userType:'TRIAL_ENTERPRISE'},
+    {userType:'DUMATE_ENTERPRISE'},
+    ...[{}, [{message:123}], [{message:'本月资源点额度已用完？private-value'}],
+      [{message:'unknown notice: quota_exceeded private-value'}]].map(cards => ({userType:'DUMATE_ENTERPRISE', userActions:{cards}})),
+  ]) {
+    const x = await setup([{content:{type:'QUOTA_EXCEED', detail}}])
+    const response = await x.fetchChat({stream})
+    assert.equal(response.status, stream ? 200 : 429)
+    if (!stream) assert.equal(response.headers.get('X-Magpie-Sign-In'), 'kept')
+    const body = await response.text()
+    const error = stream
+      ? body.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6))).find(frame => frame.error).error
+      : JSON.parse(body).error
+    assert.equal(error.code, 'comate_request_restricted')
+    assert.match(error.message, /限制了本次请求/)
+    assert.match(error.message, /"outcome":"request_restricted"/)
+    // The renderer scans the entire error, including nested diagnostics.
+    assert.doesNotMatch(body, /quota|额度|private-value|trial|DUMATE|"finish_reason":"stop"/i)
+    assert.equal(x.calls.filter(call => call.url.endsWith('/execute')).length, 1)
   }
 })
 
-test('quota without an upstream account type stays generic', async () => {
-  const x = await setup([{content:{type:'QUOTA_EXCEED'}}])
-  const response = await x.fetchChat({})
-  assert.equal(response.status, 429)
-  const {error} = await response.json()
-  assert.equal(error.code, 'comate_quota_exceeded')
-  assert.match(error.message, /QUOTA_EXCEED/)
-  assert.doesNotMatch(error.message, /enterprise trial/)
-})
 test('empty successful terminal is an error',async()=>{const x=await setup([answer({end:true})]);assert.equal((await x.fetchChat({})).status,502)})
 test('cloud model aliases isolate accounts and plugin instances',async()=>{
  const fetchImpl=async(url,init)=>{const license=decodeURIComponent(init.headers['login-name']);return Response.json({code:0,data:[{modelId:license+'-model',modelType:'same'}]})}

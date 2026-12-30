@@ -2,7 +2,7 @@ import { randomUUID as nodeRandomUUID } from "node:crypto"
 import { cloudHooks, enterpriseOrigin } from "./cloud.mjs"
 import {
   buildQuery,
-  COMATE_QUOTA_ERROR,
+  isComateLimitCode,
   comatePieces,
   consumeComateSSE,
   events,
@@ -247,7 +247,7 @@ async function finished(chat, response, task, toolSpec, uuid, license) {
   if (!result.ok) {
     task.cleanup()
     const code = result.terminal?.errorCode
-    return errorResponse(code === COMATE_QUOTA_ERROR ? 429 : 502, result.error, "kept", license, code)
+    return errorResponse(isComateLimitCode(code) ? 429 : 502, result.error, "kept", license, code)
   }
 
   const completion = completionResult(chat, result, toolSpec, uuid)

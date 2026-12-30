@@ -444,10 +444,10 @@ test("an unexpected native call cannot escape the image-only preparation turn", 
   assert.equal(f.executions().length, 1)
 })
 
-test("quota exhaustion during image preparation remains a quota error", async () => {
+test("unconfirmed restriction during image preparation stops before submission", async () => {
   const f = await fixture(() => [{ content: { type: "QUOTA_EXCEED" } }])
   const response = await f.request(largeHistory())
   assert.equal(response.status, 429)
-  assert.equal((await response.json()).error.code, "comate_quota_exceeded")
+  assert.equal((await response.json()).error.code, "comate_request_restricted")
   assert.equal(f.executions().length, 1)
 })
