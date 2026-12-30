@@ -513,7 +513,7 @@ export function cloudHooks(hooks, options = {}, shared) {
           return response.body
         }
         const nativeCalls = []
-        const imagePlan = { submitAfterImages, split, count: uploaded.length, imageBytes }
+        const imagePlan = { submitAfterImages, split, count: uploaded.length, imageBytes, continued: Boolean(previous) }
         const adapted = new Response(cloudBody(response.body, request.toolSpec, nativeCalls, controller, signal, options.streamIdle, usage, correctContract, chat, restartCorrection, imagePlan), { headers: { "content-type": "text/event-stream" } })
         let committed = false
         let abortListener
@@ -615,12 +615,52 @@ function exhaustionMessage(detail) {
   }
 }
 
+// Require explicit provider evidence. Account type and model names do not identify the cause.
+const restrictionRules = [
+  ["proxy_policy", /^(?:PROXY_NOT_ALLOWED|PROXY_ACCESS_DENIED|proxy requests are not allowed|不允许通过代理访问|禁止代理访问|不支持代理请求)$/i,
+    "Comate 云端明确拒绝代理访问。请联系管理员确认允许的接入方式。"],
+  ["client_policy", /^(?:CLIENT_NOT_ALLOWED|UNSUPPORTED_CLIENT|unsupported client|不支持当前客户端|当前客户端不受支持|当前客户端未获授权)$/i,
+    "Comate 云端不允许当前客户端接入。请联系管理员核对客户端授权。"],
+  ["frequency", /^(?:RATE_LIMIT_EXCEEDED|rate limit exceeded|too many requests|请求(?:频率)?过于频繁|请求频率过高|请求太频繁)$/i,
+    "Comate 云端提示请求过于频繁，请降低请求频率后重试。"],
+  ["concurrency", /^(?:CONCURRENCY_LIMIT_EXCEEDED|too many concurrent requests|并发请求数已达上限|并发数超过限制|并发请求过多)$/i,
+    "Comate 云端提示并发请求过多，请等待在途请求完成后重试。"],
+]
+
+function restrictionMessage(content, turn) {
+  const detail = content.detail ?? {}
+  const actions = detail.userActions
+  const cards = Array.isArray(actions?.cards) ? actions.cards : []
+  const candidates = [detail.reason, detail.code, detail.errorCode, detail.exceptionMsg, detail.message,
+    content.text, actions?.headerMessage, actions?.footerMessage, ...cards.map(card => card?.message)]
+  // Diagnostics are consumed as text by downstream classifiers. Do not
+  // forward notices, keys, links or unrecognized provider codes.
+  const matches = new Map()
+  let hasNotice = false
+  for (const value of candidates) {
+    const text = str(value).trim()
+    if (!text) continue
+    hasNotice = true
+    const first = text.split(/[，。！,!.]/u, 1)[0].trim()
+    for (const [reason, pattern, message] of restrictionRules) {
+      if (pattern.test(first)) matches.set(reason, message)
+    }
+  }
+  if (matches.size === 1) {
+    const [[reason, message]] = matches
+    turn.restriction_reason = reason
+    return message
+  }
+  turn.restriction_reason = matches.size ? "conflicting" : hasNotice ? "unrecognized" : "unspecified"
+  return "Comate 云端限制了本次请求，具体原因未确认。请稍后重试。"
+}
+
 function checkCloudEvent(content, turn) {
   if (content.type === "QUOTA_EXCEED") {
     const exhausted = exhaustionMessage(content.detail)
     // Clients classify the full message, including diagnostic fields.
     turn.outcome = exhausted ? "quota_exceeded" : "request_restricted"
-    const message = exhausted ?? "Comate 云端限制了本次请求，具体原因未确认。请稍后重试。"
+    const message = exhausted ?? restrictionMessage(content, turn)
     throw Object.assign(new Error(message), { code: exhausted ? COMATE_QUOTA_ERROR : COMATE_RESTRICTION_ERROR })
   }
   if (content.type === "NEED_RETRY_EXCEPTION") {
@@ -984,6 +1024,9 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
       const last = diagnostics.turns.at(-1)
       if (last?.outcome === "stream_open") last.outcome = "failed"
       const errorCode = isComateLimitCode(error.code) ? error.code : undefined
+      if (errorCode === COMATE_RESTRICTION_ERROR && last) {
+        last.task_mode = last.phase === "fresh_task_recovery" ? "restarted" : images.continued ? "continued" : "new"
+      }
       yield frame({ type: "task_failed", errorCode, errorMessage: `${error.message} [comate_diagnostics=${JSON.stringify(diagnostics)}]` })
     }
   }

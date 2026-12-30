@@ -204,6 +204,55 @@ for (const stream of [false, true]) test(`unconfirmed restrictions never signal 
   }
 })
 
+for (const stream of [false, true]) test(`explicit restrictions use fixed reasons without forwarding notices (stream=${stream})`, async () => {
+  for (const [detail, reason, hint] of [
+    [{reason:'PROXY_NOT_ALLOWED'}, 'proxy_policy', /拒绝代理访问/],
+    [{userActions:{cards:[{message:'不允许通过代理访问，请查看 private-link'}]}}, 'proxy_policy', /拒绝代理访问/],
+    [{errorCode:'UNSUPPORTED_CLIENT'}, 'client_policy', /客户端授权/],
+    [{exceptionMsg:'请求过于频繁，请联系 private-user'}, 'frequency', /请求过于频繁/],
+    [{userActions:{headerMessage:'Too many concurrent requests.'}}, 'concurrency', /并发请求过多/],
+    [{message:'proxy connection failed', key:'private-key'}, 'unrecognized', /具体原因未确认/],
+    [{message:'是否禁止代理访问？'}, 'unrecognized', /具体原因未确认/],
+    [{reason:'PROXY_NOT_ALLOWED', message:'请求频率过高'}, 'conflicting', /具体原因未确认/],
+    [{userActions:{cards:[null,{message:{}}]}}, 'unspecified', /具体原因未确认/],
+  ]) {
+    const x = await setup([{content:{type:'QUOTA_EXCEED', detail}}])
+    const response = await x.fetchChat({stream})
+    assert.equal(response.status, stream ? 200 : 429)
+    const raw = await response.text()
+    const error = stream
+      ? raw.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6))).find(frame => frame.error).error
+      : JSON.parse(raw).error
+    assert.equal(error.code, 'comate_request_restricted')
+    assert.match(error.message, hint)
+    const diag = JSON.parse(error.message.split(' [comate_diagnostics=')[1].slice(0, -1))
+    assert.equal(diag.turns[0].restriction_reason, reason)
+    assert.equal(diag.turns[0].task_mode, 'new')
+    assert.doesNotMatch(raw, /private-|quota|额度|PROXY_NOT_ALLOWED|UNSUPPORTED_CLIENT|"finish_reason":"|"usage":/i)
+    assert.equal(x.calls.filter(call => call.url.endsWith('/execute')).length, 1)
+  }
+})
+
+test('continuation restriction reports task reuse without automatically replaying the request', async () => {
+  let executes = 0
+  const x = await setup(() => ++executes === 1 ? [answer({delta:'ok',end:true})]
+    : [{content:{type:'QUOTA_EXCEED', text:'并发请求过多。private-text'}}])
+  const loader = await x.hooks.auth.loader(async () => auth)
+  const request = messages => loader.fetch('https://unused', {
+    headers:{'x-magpie-comate-session':'synthetic-session'},
+    body:JSON.stringify({model:'live-model', messages}),
+  })
+  const messages = [{role:'user',content:'first'}]
+  const first = await (await request(messages)).json()
+  messages.push(first.choices[0].message, {role:'user',content:'next'})
+  const {error} = await (await request(messages)).json()
+  assert.match(error.message, /"task_mode":"continued"/)
+  assert.match(error.message, /"restriction_reason":"concurrency"/)
+  assert.doesNotMatch(error.message, /private-text|synthetic-session/)
+  assert.equal(executes, 2)
+  assert.equal(x.calls.filter(call => call.url.endsWith('/task')).length, 1)
+})
+
 test('empty successful terminal is an error',async()=>{const x=await setup([answer({end:true})]);assert.equal((await x.fetchChat({})).status,502)})
 test('cloud model aliases isolate accounts and plugin instances',async()=>{
  const fetchImpl=async(url,init)=>{const license=decodeURIComponent(init.headers['login-name']);return Response.json({code:0,data:[{modelId:license+'-model',modelType:'same'}]})}
