@@ -384,12 +384,15 @@ function largeHistory() {
 }
 
 test("a large replay stages ordered images without repeating user input, results or uploads", async () => {
+  const report = { content: { type: "TOKEN_USAGE", detail: { usage: { inputTokens: 5, cachedInputTokens: 8, outputTokens: 1 } } } }
   const f = await fixture(body => body.isFirstQuery
-    ? [{ content: { type: "ANSWER", detail: { delta: "A", reasoningDelta: "hidden fixture" } } }, ...answer("CK")]
-    : answer("visible fixture"))
+    ? [{ content: { type: "ANSWER", detail: { delta: "A", reasoningDelta: "hidden fixture" } } }, ...answer("CK"), report]
+    : [...answer("visible fixture"), report])
   const input = largeHistory()
   const stream = await (await f.request(input, { stream: true })).text()
   assert.match(stream, /visible fixture/)
+  assert.match(stream, /"total_tokens":28/)
+  assert.match(stream, /"cached_tokens":16/)
   assert.doesNotMatch(stream, /ACK|hidden fixture|"error"/)
   await message(await f.request([...input, { role: "assistant", content: "visible fixture" }, user("follow up")]))
   const [prep, actual, follow] = f.executions().map(call => call.body)

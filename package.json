@@ -1,6 +1,6 @@
 {
   "name": "@pengjunchen/magpie-comate-auth",
-  "version": "0.5.42",
+  "version": "0.5.43",
   "description": "Baidu Comate cloud provider with images, native session continuation and client-owned tools",
   "type": "module",
   "main": "./index.mjs",
@@ -11,6 +11,7 @@
     "images.mjs",
     "cloud-session.mjs",
     "usage.mjs",
+    "quota.mjs",
     "tool-adapter.mjs",
     "tool-schema.mjs",
     "tool-profiles.mjs",
@@ -36,11 +37,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/PengJunchen/magpie-comate-auth.git"
+    "url": "git+https://github.com/pjcmicebyte/magpie-comate-auth.git"
   },
   "author": "PengJunchen",
-  "homepage": "https://github.com/PengJunchen/magpie-comate-auth#readme",
+  "homepage": "https://github.com/pjcmicebyte/magpie-comate-auth#readme",
   "bugs": {
-    "url": "https://github.com/PengJunchen/magpie-comate-auth/issues"
+    "url": "https://github.com/pjcmicebyte/magpie-comate-auth/issues"
   }
 }

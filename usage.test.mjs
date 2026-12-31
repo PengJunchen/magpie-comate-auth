@@ -7,6 +7,10 @@ const auth = { type: 'api', key: 'usage-fixture' }
 const answer = detail => ({ content: { type: 'ANSWER', detail } })
 const tools = [{ type: 'function', function: { name: 'echo', parameters: { type: 'object', properties: { text: { type: 'string' } } } } }]
 const messages = [{ role: 'user', content: 'Read the task and answer.' }]
+const report = usage => ({ content: { type: 'TOKEN_USAGE', detail: { usage } } })
+const counts = { inputTokens: 52, cachedInputTokens: 13312, outputTokens: 2 }
+const terminal = answer({ delta: 'OK', end: true })
+
 async function setup(output) {
   const payloads = []
   const hooks = await ComateAuthPlugin({}, { fetchImpl: async (url, init) => {
@@ -15,6 +19,7 @@ async function setup(output) {
     const body = JSON.parse(init.body)
     payloads.push(body)
     const items = typeof output === 'function' ? output(body, payloads.length) : output
+    if (items instanceof Response) return items
     return new Response(items.map(x => 'data: ' + JSON.stringify(x) + '\n\n').join(''), { headers: { 'content-type': 'text/event-stream' } })
   } })
   const loader = await hooks.auth.loader(async () => auth)
@@ -67,7 +72,7 @@ test('stream and JSON responses agree and emit usage before DONE with explicit p
   const jsonResponse = await a.request({})
   const streamResponse = await b.request({ stream: true, stream_options: { include_usage: true } })
   assert.equal(jsonResponse.headers.get('x-comate-usage-source'), 'estimated')
-  assert.equal(streamResponse.headers.get('x-comate-usage-source'), 'estimated')
+  assert.equal(streamResponse.headers.has('x-comate-usage-source'), false)
   const json = await jsonResponse.json(), text = await streamResponse.text(), all = frames(text)
   const usage = all.filter(x => x.usage)
   assert.equal(usage.length, 1)
@@ -93,10 +98,88 @@ test('native continuation estimates retained context rather than only incrementa
 })
 
 test('failed streams never emit successful usage; explicit include_usage false is honored', async () => {
-  const bad = await setup([answer({ delta: 'partial' }), { content: { type: 'EXCEPTION' } }])
+  const bad = await setup([report(counts), answer({ delta: 'partial' }), { content: { type: 'EXCEPTION' } }])
   const failed = await (await bad.request({ stream: true })).text()
   assert.match(failed, /"error"/)
   assert.equal(frames(failed).filter(x => x.usage).length, 0)
-  const good = await setup([answer({ delta: 'OK', end: true })])
+  const good = await setup([terminal, report(counts)])
   assert.equal(frames(await (await good.request({ stream: true, stream_options: { include_usage: false } })).text()).filter(x => x.usage).length, 0)
+})
+
+test('upstream counts after ANSWER reach JSON and the final stream usage chunk exactly once', async () => {
+  const x = await setup([terminal, report(counts), report(counts), answer({ end: true })])
+  const response = await x.request({})
+  assert.equal(response.headers.get('x-comate-usage-source'), 'upstream')
+  const { usage } = await response.json()
+  assert.deepEqual(usage, {
+    prompt_tokens: 13364, completion_tokens: 2, total_tokens: 13366,
+    prompt_tokens_details: { cached_tokens: 13312 },
+    comate_usage: { source: 'upstream', scope: 'comate-cloud' },
+  })
+  const stream = await x.request({ stream: true })
+  assert.equal(stream.headers.has('x-comate-usage-source'), false)
+  const text = await stream.text()
+  assert.deepEqual(frames(text).filter(frame => frame.usage).map(frame => frame.usage), [usage])
+  assert.ok(text.endsWith('data: [DONE]\n\n'))
+  assert.equal(x.payloads.length, 2)
+})
+
+test('separate chunks, early usage, and a correction contribute once per execute', async () => {
+  const x = await setup((body, round) => {
+    if (round === 1) return [
+      report(counts), report(counts),
+      { content: { type: 'FUNCTION_CALL_END', detail: { toolUse: [{ id: 'bad', name: 'unoffered', input: {} }] } } },
+      answer({ end: true }),
+    ]
+    const items = [terminal, report({ inputTokens: 7, cachedInputTokens: 0, outputTokens: 3 })]
+    return new Response(new ReadableStream({
+      pull(controller) {
+        if (!items.length) return controller.close()
+        controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(items.shift()) + '\n\n'))
+      },
+    }), { headers: { 'content-type': 'text/event-stream' } })
+  })
+  const result = await (await x.request({ tools })).json()
+  assert.equal(x.payloads.length, 2)
+  assert.equal(result.usage.prompt_tokens, 13371)
+  assert.equal(result.usage.prompt_tokens_details.cached_tokens, 13312)
+  assert.equal(result.usage.completion_tokens, 5)
+})
+
+test('incomplete or malformed reports preserve estimation without fabricated cache hits', async () => {
+  for (const raw of [{}, { ...counts, inputTokens: -1 }, { ...counts, cachedInputTokens: 0.5 },
+    { ...counts, outputTokens: null }, { ...counts, inputTokens: Number.MAX_SAFE_INTEGER }]) {
+    const x = await setup([terminal, report(raw)])
+    const { usage } = await (await x.request({})).json()
+    valid(usage)
+    assert.equal(usage.prompt_tokens_details, undefined)
+  }
+  const x = await setup((body, round) => round === 1 ? [
+    { content: { type: 'FUNCTION_CALL_END', detail: { toolUse: [{ id: 'bad', name: 'unoffered', input: {} }] } } },
+    answer({ end: true }), report(counts),
+  ] : [terminal])
+  const { usage } = await (await x.request({ tools })).json()
+  assert.equal(x.payloads.length, 2)
+  valid(usage)
+})
+
+test('a missing trailer on an open connection has a bounded wait and releases the reader', { timeout: 2000 }, async () => {
+  let cancelled = false
+  const x = await setup(() => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(terminal) + '\n\n')) },
+    cancel() { cancelled = true },
+  }), { headers: { 'content-type': 'text/event-stream' } }))
+  const result = await (await x.request({})).json()
+  assert.equal(result.choices[0].message.content, 'OK')
+  valid(result.usage)
+  assert.ok(cancelled)
+})
+
+test('invalid trailing SSE does not turn a completed answer into an error', async () => {
+  const x = await setup(new Response('data: ' + JSON.stringify(terminal) + '\n\ndata: invalid\n\n', {
+    headers: { 'content-type': 'text/event-stream' },
+  }))
+  const result = await (await x.request({})).json()
+  assert.equal(result.choices[0].message.content, 'OK')
+  valid(result.usage)
 })

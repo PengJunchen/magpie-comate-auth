@@ -7,7 +7,8 @@ import { buildQuery, COMATE_QUOTA_ERROR, COMATE_RESTRICTION_ERROR, isComateLimit
 import { normalizeMessages, imagesFrom } from "./images.mjs"
 import { clientToolCall, clientToolContract, UnofferedToolError, ToolContractError } from "./tool-adapter.mjs"
 import { SESSION_HEADER, sessionKey, historyHash, catalogHash, continuation, nativeResults } from "./cloud-session.mjs"
-import { createUsageMeter } from "./usage.mjs"
+import { createUsageMeter, reportedUsage } from "./usage.mjs"
+import { createQuotaReader } from "./quota.mjs"
 
 export const COMATE_PUBLIC_ORIGIN = "https://comate.baidu.com"
 const API = "/api/aidevops/autocomate/rest/autowork/v2"
@@ -20,6 +21,7 @@ const MAX_SESSIONS = 64
 // terminal event so the model does not also have to emit a closing marker.
 const MAX_FORMAT_REGENERATIONS = 1
 const DEFAULT_EXECUTE_LIMIT = 3
+const USAGE_TAIL_MS = 250
 const CORRECTION_CONNECT_RETRY_DELAY_MS = 250
 const SMALL_NEXT_CALL = "Choose the smallest complete next call and return its entire JSON object before stopping. Prefer a small incremental operation supported by the offered schema instead of a large inline file body or batch. Never omit required arguments, invent append flags, or execute/split operations yourself."
 const REQUIRED_TOOL_BLOCK_MISSING = "the model did not return the required tool call block"
@@ -315,6 +317,9 @@ export function cloudHooks(hooks, options = {}, shared) {
     const accountOrigin = originOf(auth)
     return { ...account, origin: accountOrigin, scope: JSON.stringify([accountOrigin, account.license]) }
   }
+  hooks.auth.usage = createQuotaReader({
+    credential, fetchImpl, timeoutMs: options.metadataTimeoutMs, version: VERSION, publicOrigin: COMATE_PUBLIC_ORIGIN,
+  })
   const redact = (message, license) => String(message).split(license).join("[redacted]").split(encodeURIComponent(license)).join("[redacted]")
   const failure = (status, message, license = "") => new Response(JSON.stringify({ error: { type: "comate_error", message: license ? redact(message, license) : String(message), code: status } }), {
     status, headers: { "content-type": "application/json", "X-Magpie-Sign-In": status === 401 ? "expired" : "kept" },
@@ -568,18 +573,21 @@ export function cloudHooks(hooks, options = {}, shared) {
   return hooks
 }
 
-async function* timedBytes(body, controller, signal, { firstMs = 300_000, idleMs = 180_000 } = {}) {
+async function* timedBytes(body, controller, signal, tail, { firstMs = 300_000, idleMs = 180_000 } = {}) {
   const reader = body.getReader()
   let received = false
   try {
     for (;;) {
       signal.throwIfAborted()
-      const budget = received ? idleMs : firstMs
+      const idleBudget = received ? idleMs : firstMs
+      const budget = tail.deadline ? tail.deadline - performance.now() : idleBudget
+      if (tail.deadline && budget <= 0) return
       let timer, onAbort
-      const stalled = new Promise((_, reject) => {
+      const stalled = new Promise((resolve, reject) => {
         onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
         signal.addEventListener("abort", onAbort, { once: true })
         if (budget > 0) timer = setTimeout(() => {
+          if (tail.deadline) return resolve({ done: true })
           const error = new Error(`Comate stream was idle for ${budget}ms; retry the turn`)
           reject(error)
           controller.abort(error)
@@ -698,11 +706,43 @@ function checkCloudEvent(content, turn) {
   if (content.type === "EXCEPTION" || content.type === "TOOL") throw new Error(`Comate cloud stopped: ${content.type}`)
 }
 
+// Each execute (including image preparation and corrections) can report
+// usage before or just after its terminal ANSWER. Count it at most once.
+async function* executeEvents(body, controller, signal, idle, usage) {
+  const tail = {}
+  let counts, terminal
+  try {
+    for await (const event of events(timedBytes(body, controller, signal, tail, idle))) {
+      const content = event?.content
+      if (content?.type === "TOKEN_USAGE") counts ??= reportedUsage(content.detail?.usage)
+      if (terminal) {
+        if (counts || event.type === "stream_done" || performance.now() >= tail.deadline) break
+        continue
+      }
+      if (content?.type === "ANSWER" && content.detail?.end === true) {
+        terminal = event
+        if (counts || event.cancelled) break
+        tail.deadline = performance.now() + USAGE_TAIL_MS
+        continue
+      }
+      yield event
+    }
+  } catch (error) {
+    // Transport or parse errors in an optional trailer leave the answer usable.
+    if (!terminal) throw error
+  }
+  signal.throwIfAborted()
+  if (terminal) {
+    usage.execute(counts)
+    yield terminal
+  }
+}
+
 // Do not expose the internal acknowledgement or accept any tools in this turn.
 // A clean terminal event is required before sending the actual request.
-async function confirmImages(body, controller, signal, idle, turn) {
+async function confirmImages(body, controller, signal, idle, turn, usage) {
   let ack = ""
-  for await (const event of events(timedBytes(body, controller, signal, idle))) {
+  for await (const event of executeEvents(body, controller, signal, idle, usage)) {
     turn.events++
     const content = event?.content
     if (event?.cancelled === true) throw new Error("Comate cancelled image preparation")
@@ -736,7 +776,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
       if (images.submitAfterImages) {
         const turn = {phase:"image_preparation", images:images.split, events:0, outcome:"stream_open"}
         diagnostics.turns.push(turn)
-        await confirmImages(body, controller, signal, idle, turn)
+        await confirmImages(body, controller, signal, idle, turn, usage)
         diagnostics.execute_attempts++
         body = await images.submitAfterImages()
       }
@@ -750,7 +790,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
         const nativeStart = nativeCalls.length
         const initialText = correction ? null : new ToolTextParser(spec)
         let hasText = false, results, correctionText = "", formatFeedback = "", nextTerminalJson = false, restart = false
-        for await (const event of events(timedBytes(body, controller, signal, idle))) {
+        for await (const event of executeEvents(body, controller, signal, idle, usage)) {
           turn.events++
           const content = event?.content
           if (!content || typeof content.type !== "string") throw new Error("Unexpected Comate cloud event envelope")
