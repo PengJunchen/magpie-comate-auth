@@ -317,7 +317,9 @@ export function cloudHooks(hooks, options = {}, shared) {
     const accountOrigin = originOf(auth)
     return { ...account, origin: accountOrigin, scope: JSON.stringify([accountOrigin, account.license]) }
   }
-  hooks.auth.usage = createQuotaReader({ credential, fetchImpl, timeoutMs: options.metadataTimeoutMs, version: VERSION })
+  hooks.auth.usage = createQuotaReader({
+    credential, fetchImpl, timeoutMs: options.metadataTimeoutMs, version: VERSION, publicOrigin: COMATE_PUBLIC_ORIGIN,
+  })
   const redact = (message, license) => String(message).split(license).join("[redacted]").split(encodeURIComponent(license)).join("[redacted]")
   const failure = (status, message, license = "") => new Response(JSON.stringify({ error: { type: "comate_error", message: license ? redact(message, license) : String(message), code: status } }), {
     status, headers: { "content-type": "application/json", "X-Magpie-Sign-In": status === 401 ? "expired" : "kept" },

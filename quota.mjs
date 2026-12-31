@@ -28,17 +28,20 @@ export function quotaUsage({ plan, validity, quota }) {
   return out
 }
 
-export function createQuotaReader({ credential, fetchImpl, version, timeoutMs = 15_000 }) {
+export function createQuotaReader({ credential, fetchImpl, version, publicOrigin, timeoutMs = 15_000 }) {
   return async getAuth => {
     let account
     try { account = await credential(getAuth) }
     catch (error) { return { error: error?.signIn === 'expired' ? 'Comate 未登录，请重新登录' : '无法读取 Comate 本机登录状态', signIn: error?.signIn === 'expired' ? 'expired' : 'kept' } }
     if (!account?.license || !account.origin) return { error: 'Comate 未登录，请重新登录', signIn: 'kept' }
     const license = account.license, encoded = encodeURIComponent(license)
+    // Enterprise deployments serve the allowance endpoint under /console.
+    const isPublic = account.origin === publicOrigin || account.origin === 'https://comate-external-test.now.baidu.com'
+    const costPath = isPublic ? '/api/openapi/v3/agent/daily_cost' : '/api/console/openapi/v3/agent/daily_cost'
     const paths = [
       `/api/key/type/${encoded}`,
       `/api/key/expiring/detail/${encoded}`,
-      `/api/openapi/v3/agent/daily_cost?username=${encoded}`,
+      `${costPath}?username=${encoded}`,
     ]
     const results = await Promise.allSettled(paths.map(async path => {
       const response = await fetchImpl(account.origin + path, {

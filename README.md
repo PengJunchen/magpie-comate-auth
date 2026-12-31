@@ -248,7 +248,7 @@ shell 路径需要客户端环境中可用的 ripgrep；插件不会在后台安
 
 - `/api/key/type/{license}`：套餐名称或套餐类型。
 - `/api/key/expiring/detail/{license}`：授权剩余有效天数。
-- `/api/openapi/v3/agent/daily_cost?username={license}`：日/月额度。
+- `/api/openapi/v3/agent/daily_cost?username={license}` 用于公共服务的日/月额度查询。企业服务使用 `/api/console/openapi/v3/agent/daily_cost?username={license}`。
 
 授权接口只有剩余天数，因此插件不会推算或声明精确的订阅到期时间，也不推断自动续费状态。
 额度读取 `usedDailyCost/maxDailyCost` 和 `usedMonthlyCost/maxMonthlyCost`，显示原始计数及使用百分比；

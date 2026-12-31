@@ -7,7 +7,7 @@ const auth={type:'api',key:license,metadata:{source:'comate-paste'}}
 const data=[{type:'个人专业版',typeCode:'INDIVIDUAL'},{validDays:14},null]
 function reader(values=data, fail={}) {
  const calls=[]
- const read=createQuotaReader({credential:async()=>({license,origin:'https://comate.baidu.com'}),version:'1.8.0',fetchImpl:async(url,init)=>{
+ const read=createQuotaReader({credential:async()=>({license,origin:'https://comate.baidu.com'}),version:'1.8.0',publicOrigin:'https://comate.baidu.com',fetchImpl:async(url,init)=>{
   const i=url.includes('/key/type/')?0:url.includes('/expiring/')?1:2
   calls.push({url,init})
   if(fail[i]==='throw')throw new Error(license)
@@ -53,7 +53,7 @@ test('all unauthorized endpoints mark expired',async()=>{
  const {read}=reader(data,{0:401,1:401,2:401});assert.equal((await read(()=>auth)).signIn,'expired')
 })
 test('malformed envelope is an error, not a successful zero allowance',async()=>{
- const read=createQuotaReader({credential:async()=>({license,origin:'https://comate.baidu.com'}),version:'1.8.0',fetchImpl:async()=>Response.json({data:null})})
+ const read=createQuotaReader({credential:async()=>({license,origin:'https://comate.baidu.com'}),version:'1.8.0',publicOrigin:'https://comate.baidu.com',fetchImpl:async()=>Response.json({data:null})})
  const v=await read(()=>auth);assert.ok(v.error);assert.equal(v.signIn,'kept');assert.deepEqual(v.windows,[])
 })
 test('sensitive values echoed as a plan are redacted',async()=>{
@@ -113,7 +113,7 @@ test('account usage respects public, enterprise and legacy origins on the same p
   const hooks = await ComateAuthPlugin({}, {
     privateOrigin: 'https://legacy.example.com',
     fetchImpl: async (url, init) => {
-      requests.push({ origin: new URL(url).origin, key: init.headers['login-name'] })
+      requests.push({ url: new URL(url), key: init.headers['login-name'] })
       return Response.json({ status: 'OK', data: null })
     },
   })
@@ -123,7 +123,12 @@ test('account usage respects public, enterprise and legacy origins on the same p
     ['legacy', {}, 'https://legacy.example.com'],
   ]) {
     await hooks.auth.usage(() => ({ type: 'api', key, metadata }))
-    assert.deepEqual(requests.splice(0), Array(3).fill({ origin, key }))
+    assert.equal(requests.length, 3)
+    assert.ok(requests.every(request => request.url.origin === origin && request.key === key))
+    const path = key === 'public' ? '/api/openapi/v3/agent/daily_cost' : '/api/console/openapi/v3/agent/daily_cost'
+    assert.equal(requests[2].url.pathname, path)
+    assert.equal(requests[2].url.searchParams.get('username'), key)
+    requests.length = 0
   }
   const result = await hooks.auth.usage(() => ({
     type: 'api', key: 'invalid', metadata: { connection: 'enterprise', serviceOrigin: 'https://team.example.com/path' },
