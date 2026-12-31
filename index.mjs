@@ -228,10 +228,6 @@ function chunkEncoder(chat, uuid) {
   return { encode, usage, done: "data: [DONE]\n\n" }
 }
 
-function usageHeaders(task) {
-  return task.usage ? { "X-Comate-Usage-Source": "estimated" } : {}
-}
-
 async function finished(chat, response, task, toolSpec, uuid, license) {
   let result
   try {
@@ -253,11 +249,15 @@ async function finished(chat, response, task, toolSpec, uuid, license) {
   const completion = completionResult(chat, result, toolSpec, uuid)
   if (completion.error) { task.cleanup(); return errorResponse(502, completion.error, "kept", license) }
   task.succeed?.(completion.toolCalls)
-  if (task.usage) completion.body.usage = task.usage()
+  const headers = { "content-type": "application/json" }
+  if (task.usage) {
+    completion.body.usage = task.usage()
+    headers["X-Comate-Usage-Source"] = completion.body.usage.comate_usage.source
+  }
   task.cleanup()
   return new Response(JSON.stringify(completion.body), {
     status: 200,
-    headers: { "content-type": "application/json", ...usageHeaders(task) },
+    headers,
   })
 }
 
@@ -368,7 +368,7 @@ function streamed(chat, response, task, toolSpec, uuid, license) {
     },
   }, { highWaterMark: 0 }), {
     status: 200,
-    headers: { "content-type": "text/event-stream", "cache-control": "no-cache", ...usageHeaders(task) },
+    headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
   })
 }
 

@@ -1,6 +1,3 @@
-// Comate's cloud execute stream currently omits provider token counts. These
-// estimates describe the client-visible context, not billing or hidden cloud
-// prompts/compaction. Keep provenance beside the OpenAI-compatible counters.
 const METHOD = "unicode-density-v1"
 const IMAGE_TOKENS = 1024
 
@@ -15,16 +12,44 @@ function units(text) {
   return count
 }
 
+// A single execute reports uncached input and cache reads separately.
+export function reportedUsage(raw) {
+  if (!raw) return null
+  const { inputTokens, cachedInputTokens = 0, outputTokens } = raw
+  const counts = [inputTokens, cachedInputTokens, outputTokens]
+  if (!counts.every(count => Number.isSafeInteger(count) && count >= 0)) return null
+  return { input: inputTokens + cachedInputTokens, cached: cachedInputTokens, output: outputTokens }
+}
+
 export function createUsageMeter(messages, tools, instructions, images = new Map()) {
-  const transcript = messages.map(message => JSON.stringify(message)).join("\n")
-  const imageCount = [...images.values()].reduce((sum, list) => sum + list.length, 0)
-  const prompt = Math.ceil(units(instructions + "\n\nConversation transcript:\n" + transcript + "\n" + JSON.stringify(tools)) / 4) + imageCount * IMAGE_TOKENS
+  let input = 0, cached = 0, output = 0
+  let complete = true, reported = false
   let textUnits = 0, reasoningUnits = 0
   return {
+    execute(counts) {
+      // A partial sum would undercount a request with internal corrections.
+      if (!counts) { complete = false; return }
+      reported = true
+      input += counts.input
+      cached += counts.cached
+      output += counts.output
+    },
     text(value) { textUnits += units(value) },
     reasoning(value) { reasoningUnits += units(value) },
     tool(call) { textUnits += units(JSON.stringify({ name: call.name, arguments: call.input })) },
     value() {
+      if (complete && reported && Number.isSafeInteger(input + output)) {
+        return {
+          prompt_tokens: input,
+          completion_tokens: output,
+          total_tokens: input + output,
+          prompt_tokens_details: { cached_tokens: cached },
+          comate_usage: { source: "upstream", scope: "comate-cloud" },
+        }
+      }
+      const transcript = messages.map(message => JSON.stringify(message)).join("\n")
+      const imageCount = [...images.values()].reduce((sum, list) => sum + list.length, 0)
+      const prompt = Math.ceil(units(instructions + "\n\nConversation transcript:\n" + transcript + "\n" + JSON.stringify(tools)) / 4) + imageCount * IMAGE_TOKENS
       const reasoning = Math.ceil(reasoningUnits / 4)
       const completion = Math.ceil(textUnits / 4) + reasoning
       return {
