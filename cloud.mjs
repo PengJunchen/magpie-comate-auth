@@ -462,7 +462,8 @@ export function cloudHooks(hooks, options = {}, shared) {
         // Mutating POSTs are never retried silently: an ambiguous network error
         // must not submit the same user query or tool result twice.
         const executeInput = {
-          ...common, ...target, query, modelKey: model, modelProvider: "Auto",
+          // A model ID alone does not specify a provider override.
+          ...common, ...target, query, modelKey: model,
           tools: request.toolSpec.enabled ? request.toolSpec.tools.map(tool => ({ ...tool, function: { ...tool.function, name: request.toolSpec.byName.get(tool.function.name) } })) : [],
           uploadBaseInfo: { os: process.platform === "win32" ? "windows" : process.platform, ideType: "zulucli", ideName: "zulucli", ideVersion: VERSION, extName: "zulucli", extVersion: VERSION, license: a.license, username: a.who ?? "", pluginVersion: VERSION, triggerSource: "API" },
           sysInfo: {}, skillInfos: [], hasMcp: false, isUserQuery: !native.results.length || newMessages.some(message => message.role === "user"), isMockQuery: false, localIndex: 0,
@@ -601,17 +602,31 @@ function imageContexts(images) {
   return images.length ? [{ type: "IMAGE", imageIds: images.map(image => image.id), images }] : []
 }
 
-// QUOTA_EXCEED also covers requests rejected without evidence of depletion.
-// Neither account type nor arbitrary card data is a reliable exhaustion signal.
-function exhaustionMessage(detail) {
-  const cards = detail?.userActions?.cards
-  if (!Array.isArray(cards)) return
-  const notice = pattern => cards.some(card => pattern.test(str(card?.message).trim()))
+// The client accepts both the live action object and a serialized notice.
+// Never use unparseable text as a reason or forward it to the caller.
+function readActions(value, turn) {
+  const encoded = typeof value === "string"
+  if (encoded) {
+    try { value = JSON.parse(value) } catch { value = null }
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    turn.notice_format = value == null && !encoded ? "absent" : "invalid"
+    return {}
+  }
+  turn.notice_format = encoded ? "json" : "object"
+  return value
+}
+
+// Require an explicit account-specific notice, never the event name alone.
+function exhaustionMessage(detail, actions, type) {
+  const cards = Array.isArray(actions.cards) ? actions.cards : []
+  const notice = pattern => pattern.test(str(actions.headerMessage).trim()) ||
+    cards.some(card => pattern.test(str(card?.message).trim()))
   if (detail.userType === "DUMATE_ENTERPRISE" && notice(/^您?本月的?资源点额度已用完(?:[，。！]|$)/u)) {
-    return "Comate 本月资源点额度已用完，请联系企业管理员调整额度（QUOTA_EXCEED）。"
+    return `Comate 本月资源点额度已用完，请联系企业管理员调整额度（${type}）。`
   }
   if (detail.userType === "TRIAL_ENTERPRISE" && notice(/^(?:您的?)?(?:企业)?试用额度已(?:用完|耗尽)(?:[，。！]|$)/u)) {
-    return "Comate enterprise trial quota is exhausted (QUOTA_EXCEED). Contact your organization administrator."
+    return `Comate enterprise trial quota is exhausted (${type}). Contact your organization administrator.`
   }
 }
 
@@ -627,40 +642,53 @@ const restrictionRules = [
     "Comate 云端提示并发请求过多，请等待在途请求完成后重试。"],
 ]
 
-function restrictionMessage(content, turn) {
+function restrictionMessage(content, actions, turn) {
   const detail = content.detail ?? {}
-  const actions = detail.userActions
-  const cards = Array.isArray(actions?.cards) ? actions.cards : []
-  const candidates = [detail.reason, detail.code, detail.errorCode, detail.exceptionMsg, detail.message,
-    content.text, actions?.headerMessage, actions?.footerMessage, ...cards.map(card => card?.message)]
+  const cards = Array.isArray(actions.cards) ? actions.cards : []
+  const candidates = {
+    code: [detail.reason, detail.code, detail.errorCode],
+    message: [detail.exceptionMsg, detail.message, content.text],
+    header: [actions.headerMessage],
+    footer: [actions.footerMessage],
+    card: cards.map(card => card?.message),
+  }
   // Diagnostics are consumed as text by downstream classifiers. Do not
   // forward notices, keys, links or unrecognized provider codes.
   const matches = new Map()
-  let hasNotice = false
-  for (const value of candidates) {
-    const text = str(value).trim()
-    if (!text) continue
-    hasNotice = true
-    const first = text.split(/[，。！,!.]/u, 1)[0].trim()
-    for (const [reason, pattern, message] of restrictionRules) {
-      if (pattern.test(first)) matches.set(reason, message)
+  const sources = new Set()
+  for (const [source, values] of Object.entries(candidates)) {
+    for (const value of values) {
+      const text = str(value).trim()
+      if (!text) continue
+      sources.add(source)
+      const first = text.split(/[，。！,!.]/u, 1)[0].trim()
+      for (const [reason, pattern, message] of restrictionRules) {
+        if (pattern.test(first)) matches.set(reason, message)
+      }
     }
   }
+  turn.notice_sources = [...sources]
   if (matches.size === 1) {
     const [[reason, message]] = matches
     turn.restriction_reason = reason
     return message
   }
-  turn.restriction_reason = matches.size ? "conflicting" : hasNotice ? "unrecognized" : "unspecified"
+  turn.restriction_reason = matches.size ? "conflicting" : turn.notice_sources.length ? "unrecognized" : "unspecified"
+  if (turn.alternative_offered) return "Comate 云端限制了本次请求并提供了备选模型。插件未自动切换，具体原因未确认。"
+  if (turn.restriction_event === "downgrade") return "Comate 云端要求降级，具体原因未确认。请检查所选模型的可用性。"
   return "Comate 云端限制了本次请求，具体原因未确认。请稍后重试。"
 }
 
 function checkCloudEvent(content, turn) {
-  if (content.type === "QUOTA_EXCEED") {
-    const exhausted = exhaustionMessage(content.detail)
+  if (content.type === "QUOTA_EXCEED" || content.type === "DOWNGRADE") {
+    const detail = content.detail ?? {}
+    const actions = readActions(detail.userActions, turn)
+    turn.restriction_event = content.type === "DOWNGRADE" ? "downgrade" : "limit"
+    turn.alternative_offered = !!str(detail.autoModel).trim()
+    const exhausted = exhaustionMessage(detail, actions, content.type)
     // Clients classify the full message, including diagnostic fields.
     turn.outcome = exhausted ? "quota_exceeded" : "request_restricted"
-    const message = exhausted ?? restrictionMessage(content, turn)
+    const message = exhausted ?? restrictionMessage(content, actions, turn)
     throw Object.assign(new Error(message), { code: exhausted ? COMATE_QUOTA_ERROR : COMATE_RESTRICTION_ERROR })
   }
   if (content.type === "NEED_RETRY_EXCEPTION") {

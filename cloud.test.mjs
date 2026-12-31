@@ -42,6 +42,7 @@ test('an explicit enterprise origin serves the catalog and inference', async () 
   assert.deepEqual(x.calls.map(({url}) => new URL(url).pathname.split('/').at(-1)),
     ['available', 'conversation', 'task', 'execute'])
   assert.equal(x.calls.at(-1).body.modelKey, 'live-model')
+  assert.equal(Object.hasOwn(x.calls.at(-1).body, 'modelProvider'), false)
 })
 
 test('a configured enterprise origin is not retried on the public service', async () => {
@@ -229,6 +230,39 @@ for (const stream of [false, true]) test(`explicit restrictions use fixed reason
     assert.equal(diag.turns[0].restriction_reason, reason)
     assert.equal(diag.turns[0].task_mode, 'new')
     assert.doesNotMatch(raw, /private-|quota|额度|PROXY_NOT_ALLOWED|UNSUPPORTED_CLIENT|"finish_reason":"|"usage":/i)
+    assert.equal(x.calls.filter(call => call.url.endsWith('/execute')).length, 1)
+  }
+})
+
+for (const stream of [false, true]) test(`serialized notices and downgrade events stay typed and private (stream=${stream})`, async () => {
+  const header = JSON.stringify({headerMessage:'本月资源点额度已用完。private-note'})
+  const cards = JSON.stringify({cards:[null, {message:'请求频率过高。private-note'}]})
+  for (const [type, detail, format, hint, reason, sources] of [
+    ['QUOTA_EXCEED', {userActions:cards}, 'json', /请求过于频繁/, 'frequency', ['card']],
+    ['QUOTA_EXCEED', {userActions:header, userType:'DUMATE_ENTERPRISE'}, 'json', /本月资源点额度已用完/],
+    ['QUOTA_EXCEED', {userActions:header}, 'json', /原因未确认/, 'unrecognized', ['header']],
+    ['QUOTA_EXCEED', {userActions:cards, code:'UNSUPPORTED_CLIENT'}, 'json', /原因未确认/, 'conflicting', ['code','card']],
+    ['DOWNGRADE', {userActions:'{private-bad', autoModel:'private-model'}, 'invalid', /备选模型/, 'unspecified', []],
+    ['DOWNGRADE', {userActions:{footerMessage:'private-footer'}, message:'private-detail'}, 'object', /要求降级/, 'unrecognized', ['message','footer']],
+    ['DOWNGRADE', {}, 'absent', /要求降级/, 'unspecified', []],
+  ]) {
+    const x = await setup([{content:{type, detail}}])
+    const response = await x.fetchChat({stream})
+    assert.equal(response.status, stream ? 200 : 429)
+    const raw = await response.text()
+    const error = stream
+      ? raw.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6))).find(frame => frame.error).error
+      : JSON.parse(raw).error
+    assert.match(error.message, hint)
+    assert.equal(error.code, reason ? 'comate_request_restricted' : 'comate_quota_exceeded')
+    const [turn] = JSON.parse(error.message.split(' [comate_diagnostics=')[1].slice(0, -1)).turns
+    assert.equal(turn.restriction_event, type === 'DOWNGRADE' ? 'downgrade' : 'limit')
+    assert.equal(turn.alternative_offered, !!detail.autoModel)
+    assert.equal(turn.notice_format, format)
+    assert.equal(turn.restriction_reason, reason)
+    assert.deepEqual(turn.notice_sources, sources)
+    if (reason) assert.doesNotMatch(raw, /quota|额度/i)
+    assert.doesNotMatch(raw, /private-|UNSUPPORTED_CLIENT|"finish_reason":"stop"/)
     assert.equal(x.calls.filter(call => call.url.endsWith('/execute')).length, 1)
   }
 })
