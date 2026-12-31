@@ -278,6 +278,10 @@ npm 载荷只有 LICENSE、README.md、index.mjs、cloud.mjs、cloud-session.mjs
 没有安装器、二进制或生命周期脚本。当前使用 GitHub 分发；未来若发布 npm，也使用个人作用域包名。
 详见源码中的 [VALIDATION.md](./VALIDATION.md)。
 
+## 致谢
+
+- 感谢 [@qwe266](https://github.com/qwe266) 在 [Issue #3](https://github.com/pjcmicebyte/magpie-comate-auth/issues/3) 中提供复现数据，发现 `TOKEN_USAGE` 会在终止 `ANSWER` 之后到达，并提出了修复缓存读取和 Token 用量统计的方案。
+
 ## 来源与维护
 
 独立项目的运行源码来自 [PengJunchen/plugins](https://github.com/PengJunchen/plugins/tree/codex/comate-cloud-local-20261102/packages/comate) 提交 `48801b2`；保留 MIT 许可及贡献者声明。吸收 Liu-LingYu 0.2.13 的部分云端协议思路。后续以本仓库根目录源码和测试维护公开插件。
