@@ -8,6 +8,7 @@ import { normalizeMessages, imagesFrom } from "./images.mjs"
 import { clientToolCall, clientToolContract, UnofferedToolError, ToolContractError } from "./tool-adapter.mjs"
 import { SESSION_HEADER, sessionKey, historyHash, catalogHash, continuation, nativeResults } from "./cloud-session.mjs"
 import { createUsageMeter, reportedUsage } from "./usage.mjs"
+import { createQuotaReader } from "./quota.mjs"
 
 export const COMATE_PUBLIC_ORIGIN = "https://comate.baidu.com"
 const API = "/api/aidevops/autocomate/rest/autowork/v2"
@@ -316,6 +317,7 @@ export function cloudHooks(hooks, options = {}, shared) {
     const accountOrigin = originOf(auth)
     return { ...account, origin: accountOrigin, scope: JSON.stringify([accountOrigin, account.license]) }
   }
+  hooks.auth.usage = createQuotaReader({ credential, fetchImpl, timeoutMs: options.metadataTimeoutMs, version: VERSION })
   const redact = (message, license) => String(message).split(license).join("[redacted]").split(encodeURIComponent(license)).join("[redacted]")
   const failure = (status, message, license = "") => new Response(JSON.stringify({ error: { type: "comate_error", message: license ? redact(message, license) : String(message), code: status } }), {
     status, headers: { "content-type": "application/json", "X-Magpie-Sign-In": status === 401 ? "expired" : "kept" },
